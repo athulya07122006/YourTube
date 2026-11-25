@@ -1,0 +1,38 @@
+import express from "express";
+import {
+  deletecomment,
+  getallcomment,
+  postcomment,
+  editcomment,
+  translatecomment,
+  reactToComment,
+  reportComment,
+  getModerationQueue,
+  reviewModerationDecision,
+  getModerationLogs,
+} from "../controllers/comment.js";
+import { optionalAuth, verifyAuth, requireModerator } from "../middleware/auth.js";
+
+const routes = express.Router();
+
+// --- Moderator Routes (must precede /:videoid to avoid param collision) ---
+routes.get("/moderation/queue", verifyAuth, requireModerator, getModerationQueue);
+routes.get("/moderation/logs", verifyAuth, requireModerator, getModerationLogs);
+routes.patch("/moderation/:id", verifyAuth, requireModerator, reviewModerationDecision);
+
+// --- Comment Translation ---
+routes.post("/:id/translate", optionalAuth, translatecomment);
+
+// --- Comment Reactions (Like / Dislike) & Reporting ---
+routes.post("/:id/react", verifyAuth, reactToComment);
+routes.post("/:id/report", verifyAuth, reportComment);
+
+// --- Standard Comment CRUD Routes ---
+routes.get("/:videoid", optionalAuth, getallcomment);
+routes.post("/postcomment", verifyAuth, postcomment);
+routes.delete("/deletecomment/:id", verifyAuth, deletecomment);
+routes.delete("/:id", verifyAuth, deletecomment);
+routes.post("/editcomment/:id", verifyAuth, editcomment);
+routes.patch("/:id", verifyAuth, editcomment);
+
+export default routes;

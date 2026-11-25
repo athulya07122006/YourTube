@@ -1,0 +1,418 @@
+import mongoose from "mongoose";
+import TrustedDevice from "../Modals/TrustedDevice.js";
+import LoginHistory from "../Modals/LoginHistory.js";
+import OTPChallenge from "../Modals/OTPChallenge.js";
+import User from "../Modals/Auth.js";
+import {
+  evaluateLoginSecurity,
+  hashDeviceId,
+  getApproximateLocation,
+  parseUserAgent,
+} from "../services/securityService.js";
+import {
+  createAndSendOTPChallenge,
+  resendOTP,
+  verifyOTPChallenge,
+} from "../services/otpService.js";
+import { getThemeStateForUser } from "../services/themeService.js";
+
+/**
+ * POST /auth/login-security/check (verifyAuth)
+ * Evaluates whether current sign-in is from a recognized device & location.
+ * Allows normal access if recognized; returns otp_required if new device/city/state.
+ */
+export const checkLoginSecurity = async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ message: "Authentication required." });
+    }
+
+    const assessment = await evaluateLoginSecurity(req.user, req);
+
+    // Set HTTP-only device identifier cookie if newly generated or missing
+    if (assessment.deviceId) {
+      res.cookie("yourtube_device_id", assessment.deviceId, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "lax",
+        maxAge: 365 * 24 * 60 * 60 * 1000, // 1 year
+      });
+    }
+
+    if (assessment.status === "allowed") {
+      // Update lastLoginAt on recognized trusted device
+      await TrustedDevice.updateOne(
+        { user: req.user._id, hashedDeviceId: assessment.hashedDeviceId },
+        { $set: { lastLoginAt: new Date() } }
+      );
+
+      // Audit login history
+      await LoginHistory.create({
+        user: req.user._id,
+        hashedDeviceId: assessment.hashedDeviceId,
+        deviceName: assessment.deviceMetadata.deviceName,
+        browser: assessment.deviceMetadata.browser,
+        os: assessment.deviceMetadata.os,
+        ip: assessment.deviceMetadata.ip,
+        city: assessment.deviceMetadata.city,
+        state: assessment.deviceMetadata.state,
+        country: assessment.deviceMetadata.country,
+        status: "allowed",
+        reason: "Recognized trusted device and location.",
+      });
+
+      const themeState = getThemeStateForUser(req.user);
+
+      return res.status(200).json({
+        status: "allowed",
+        message: "Login recognized and permitted.",
+        deviceId: assessment.deviceId,
+        themeState,
+        user: {
+          _id: req.user._id,
+          email: req.user.email,
+          name: req.user.name,
+          plan: req.user.plan,
+          themePreference: req.user.themePreference || "auto",
+          resolvedTheme: themeState.resolvedTheme,
+        },
+      });
+    }
+
+    // New device / new location detected -> Issue OTP challenge
+    const preferredMethod = req.body?.deliveryMethod || "email";
+    const otpResult = await createAndSendOTPChallenge({
+      user: req.user,
+      deviceMetadata: {
+        ...assessment.deviceMetadata,
+        deviceId: assessment.deviceId,
+        hashedDeviceId: assessment.hashedDeviceId,
+      },
+      preferredMethod,
+    });
+
+    // Record login audit with status otp_required
+    await LoginHistory.create({
+      user: req.user._id,
+      hashedDeviceId: assessment.hashedDeviceId,
+      deviceName: assessment.deviceMetadata.deviceName,
+      browser: assessment.deviceMetadata.browser,
+      os: assessment.deviceMetadata.os,
+      ip: assessment.deviceMetadata.ip,
+      city: assessment.deviceMetadata.city,
+      state: assessment.deviceMetadata.state,
+      country: assessment.deviceMetadata.country,
+      status: "otp_required",
+      reason: assessment.reason,
+    });
+
+    return res.status(200).json({
+      status: "otp_required",
+      reason: assessment.reason,
+      challengeId: otpResult.challengeId,
+      deliveryMethod: otpResult.deliveryMethod,
+      maskedDestination: otpResult.maskedDestination,
+      expiresAt: otpResult.expiresAt,
+      cooldownSeconds: otpResult.cooldownSeconds,
+      emailSent: otpResult.emailSent,
+      deviceId: assessment.deviceId,
+      deviceMetadata: assessment.deviceMetadata,
+      ...(otpResult._testOtp ? { _testOtp: otpResult._testOtp } : {}),
+    });
+  } catch (error) {
+    console.error("checkLoginSecurity error:", error);
+    return res.status(500).json({ message: "Error evaluating login security." });
+  }
+};
+
+/**
+ * POST /auth/otp/send (verifyAuth or by challengeId)
+ * Resends OTP for an active challenge with cooldown enforcement.
+ */
+export const sendOtp = async (req, res) => {
+  try {
+    const { challengeId } = req.body || {};
+    if (!challengeId) {
+      return res.status(400).json({ message: "challengeId is required." });
+    }
+
+    // Determine user: either req.user from verifyAuth or challenge lookup
+    let targetUser = req.user;
+    if (!targetUser) {
+      const challenge = await OTPChallenge.findOne({ challengeId }).populate("user");
+      if (!challenge || !challenge.user) {
+        return res.status(404).json({ message: "Invalid or expired challenge." });
+      }
+      targetUser = challenge.user;
+    }
+
+    const resendResult = await resendOTP(challengeId, targetUser);
+    if (!resendResult.success) {
+      return res.status(resendResult.cooldownActive ? 429 : 400).json({
+        message: resendResult.error,
+        cooldownActive: resendResult.cooldownActive,
+        waitSeconds: resendResult.waitSeconds,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Verification code resent to ${resendResult.maskedDestination}.`,
+      ...resendResult,
+    });
+  } catch (error) {
+    console.error("sendOtp error:", error);
+    return res.status(500).json({ message: "Failed to resend verification code." });
+  }
+};
+
+/**
+ * POST /auth/otp/verify (verifyAuth or by challengeId)
+ * Verifies submitted 6-digit OTP against stored hash.
+ * On success, adds device to user's TrustedDevice list.
+ */
+export const verifyOtp = async (req, res) => {
+  try {
+    const { challengeId, otp } = req.body || {};
+    if (!challengeId || !otp) {
+      return res.status(400).json({ message: "challengeId and otp are required." });
+    }
+
+    let targetUser = req.user;
+    let challenge = await OTPChallenge.findOne({ challengeId });
+    if (!challenge) {
+      return res.status(404).json({ message: "Security challenge not found." });
+    }
+
+    if (!targetUser) {
+      targetUser = await User.findById(challenge.user);
+      if (!targetUser) {
+        return res.status(404).json({ message: "Associated user not found." });
+      }
+    } else if (challenge.user.toString() !== targetUser._id.toString()) {
+      return res.status(403).json({ message: "Forbidden: Challenge belongs to another user." });
+    }
+
+    const verificationResult = await verifyOTPChallenge({
+      challengeId,
+      user: targetUser,
+      submittedOtp: otp,
+    });
+
+    if (!verificationResult.success) {
+      // Record failed attempt in history
+      await LoginHistory.create({
+        user: targetUser._id,
+        hashedDeviceId: challenge.deviceMetadata?.hashedDeviceId,
+        deviceName: challenge.deviceMetadata?.deviceName || "Unknown Device",
+        ip: challenge.deviceMetadata?.ip,
+        city: challenge.deviceMetadata?.city,
+        state: challenge.deviceMetadata?.state,
+        country: challenge.deviceMetadata?.country,
+        status: verificationResult.isBlocked ? "blocked" : "otp_failed",
+        reason: verificationResult.error,
+      });
+
+      return res.status(400).json({
+        success: false,
+        message: verificationResult.error,
+        remainingAttempts: verificationResult.remainingAttempts,
+        isBlocked: verificationResult.isBlocked,
+        isExpired: verificationResult.isExpired,
+      });
+    }
+
+    // OTP verified successfully!
+    const meta = verificationResult.deviceMetadata || challenge.deviceMetadata || {};
+    const hashedDeviceId = meta.hashedDeviceId || hashDeviceId(meta.deviceId);
+
+    // Add or update TrustedDevice for this user
+    let trustedDevice = await TrustedDevice.findOne({
+      user: targetUser._id,
+      hashedDeviceId,
+    });
+
+    if (trustedDevice) {
+      trustedDevice.isTrusted = true;
+      trustedDevice.isRevoked = false;
+      trustedDevice.revokedAt = null;
+      trustedDevice.lastLoginAt = new Date();
+      trustedDevice.city = meta.city || trustedDevice.city;
+      trustedDevice.state = meta.state || trustedDevice.state;
+      trustedDevice.ip = meta.ip || trustedDevice.ip;
+      await trustedDevice.save();
+    } else {
+      trustedDevice = await TrustedDevice.create({
+        user: targetUser._id,
+        hashedDeviceId,
+        deviceName: meta.deviceName || "Verified Device",
+        browser: meta.browser || "Browser",
+        os: meta.os || "OS",
+        ip: meta.ip || null,
+        city: meta.city || null,
+        state: meta.state || null,
+        country: meta.country || "India",
+        isTrusted: true,
+        isRevoked: false,
+        lastLoginAt: new Date(),
+      });
+    }
+
+    // Record successful login history
+    await LoginHistory.create({
+      user: targetUser._id,
+      hashedDeviceId,
+      deviceName: meta.deviceName,
+      browser: meta.browser,
+      os: meta.os,
+      ip: meta.ip,
+      city: meta.city,
+      state: meta.state,
+      country: meta.country,
+      status: "otp_verified",
+      reason: "OTP verified successfully. Device trusted.",
+    });
+
+    // Set HTTP-only device cookie
+    if (meta.deviceId) {
+      res.cookie("yourtube_device_id", meta.deviceId, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "lax",
+        maxAge: 365 * 24 * 60 * 60 * 1000,
+      });
+    }
+
+    const themeState = getThemeStateForUser(targetUser);
+
+    return res.status(200).json({
+      success: true,
+      message: "Security verification successful. Device has been trusted.",
+      deviceId: meta.deviceId,
+      themeState,
+      user: {
+        _id: targetUser._id,
+        email: targetUser.email,
+        name: targetUser.name,
+        plan: targetUser.plan,
+        themePreference: targetUser.themePreference || "auto",
+        resolvedTheme: themeState.resolvedTheme,
+      },
+    });
+  } catch (error) {
+    console.error("verifyOtp error:", error);
+    return res.status(500).json({ message: "Error verifying one-time password." });
+  }
+};
+
+/**
+ * GET /user/devices (verifyAuth)
+ * Returns all active and trusted devices for authenticated user.
+ */
+export const getUserDevices = async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ message: "Authentication required." });
+    }
+
+    const currentDeviceId = req.headers["x-device-id"] || req.cookies?.yourtube_device_id;
+    const currentHashedId = currentDeviceId ? hashDeviceId(currentDeviceId) : null;
+
+    const devices = await TrustedDevice.find({
+      user: req.user._id,
+      isRevoked: false,
+    })
+      .sort({ lastLoginAt: -1 })
+      .lean();
+
+    const formatted = devices.map((d) => ({
+      _id: d._id,
+      deviceName: d.deviceName,
+      browser: d.browser,
+      os: d.os,
+      city: d.city,
+      state: d.state,
+      country: d.country,
+      lastLoginAt: d.lastLoginAt,
+      createdAt: d.createdAt,
+      isTrusted: d.isTrusted,
+      isCurrent: currentHashedId ? d.hashedDeviceId === currentHashedId : false,
+    }));
+
+    return res.status(200).json({
+      success: true,
+      devices: formatted,
+    });
+  } catch (error) {
+    console.error("getUserDevices error:", error);
+    return res.status(500).json({ message: "Failed to fetch devices." });
+  }
+};
+
+/**
+ * DELETE /user/devices/:id (verifyAuth)
+ * Revokes a trusted device. Requires OTP on next sign-in from that device.
+ */
+export const revokeDevice = async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: "Invalid device ID format." });
+  }
+
+  try {
+    if (!req.user) {
+      return res.status(401).json({ message: "Authentication required." });
+    }
+
+    const device = await TrustedDevice.findById(id);
+    if (!device) {
+      return res.status(404).json({ message: "Device record not found." });
+    }
+
+    // Strict ownership verification: cannot revoke another user's device
+    if (device.user.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        message: "Forbidden: You cannot modify or revoke another user's device.",
+      });
+    }
+
+    device.isRevoked = true;
+    device.isTrusted = false;
+    device.revokedAt = new Date();
+    await device.save();
+
+    return res.status(200).json({
+      success: true,
+      message: `Device "${device.deviceName}" revoked successfully.`,
+      revokedDeviceId: device._id,
+    });
+  } catch (error) {
+    console.error("revokeDevice error:", error);
+    return res.status(500).json({ message: "Failed to revoke device." });
+  }
+};
+
+/**
+ * GET /user/login-history (verifyAuth)
+ * Returns recent login history audit records for authenticated user.
+ */
+export const getLoginHistory = async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ message: "Authentication required." });
+    }
+
+    const history = await LoginHistory.find({ user: req.user._id })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .lean();
+
+    return res.status(200).json({
+      success: true,
+      history,
+    });
+  } catch (error) {
+    console.error("getLoginHistory error:", error);
+    return res.status(500).json({ message: "Failed to fetch login history." });
+  }
+};

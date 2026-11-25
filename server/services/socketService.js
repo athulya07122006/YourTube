@@ -1,0 +1,517 @@
+import { Server } from "socket.io";
+import mongoose from "mongoose";
+import { getFirebaseAuth } from "../config/firebaseAdmin.js";
+import User from "../Modals/Auth.js";
+import WatchParty from "../Modals/WatchParty.js";
+import WatchPartyMessage from "../Modals/WatchPartyMessage.js";
+
+let io = null;
+
+export const getIO = () => io;
+
+export const initSocketServer = (httpServer) => {
+  io = new Server(httpServer, {
+    cors: {
+      origin: [
+        "http://localhost:3000",
+        "http://localhost:3001",
+        process.env.FRONTEND_URL || "http://localhost:3000",
+      ],
+      credentials: true,
+      methods: ["GET", "POST"],
+    },
+    pingTimeout: 30000,
+    pingInterval: 15000,
+  });
+
+  // Socket Authentication Middleware
+  io.use(async (socket, next) => {
+    try {
+      const token =
+        socket.handshake.auth?.token ||
+        socket.handshake.headers?.authorization?.replace("Bearer ", "");
+
+      if (!token) {
+        return next(new Error("Authentication required. No token provided."));
+      }
+
+      // Test hook for automated test suites
+      if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
+        const email = token.replace("test-token-", "").toLowerCase();
+        let user = await User.findOne({ email });
+        if (!user) {
+          user = await User.create({
+            email,
+            name: email.split("@")[0],
+            channelname: email.split("@")[0],
+          });
+        }
+        socket.user = user;
+        return next();
+      }
+
+      const firebaseAuth = getFirebaseAuth();
+      if (!firebaseAuth) {
+        return next(new Error("Firebase Admin not configured."));
+      }
+
+      const decodedToken = await firebaseAuth.verifyIdToken(token);
+      const email = decodedToken.email?.toLowerCase();
+      if (!email) {
+        return next(new Error("Token does not contain email."));
+      }
+
+      let user = await User.findOne({
+        $or: [{ firebaseUid: decodedToken.uid }, { email }],
+      });
+
+      if (!user) {
+        user = await User.create({
+          email,
+          name: decodedToken.name || email.split("@")[0],
+          image: decodedToken.picture || "https://github.com/shadcn.png",
+          firebaseUid: decodedToken.uid,
+        });
+      }
+
+      socket.user = user;
+      return next();
+    } catch (err) {
+      console.error("[Socket.IO] Auth error:", err.message);
+      return next(new Error("Invalid or expired authentication token."));
+    }
+  });
+
+  io.on("connection", (socket) => {
+    const user = socket.user;
+    console.log(`[Socket.IO] Client connected: ${socket.id} (${user?.email})`);
+
+    // 1. Join Watch Party Room
+    socket.on("party:join", async ({ partyId }, callback) => {
+      try {
+        if (!partyId) return;
+
+        const party = await WatchParty.findOne({ partyId, status: "active" })
+          .populate("host", "name channelname image email")
+          .populate("video", "videotitle filepath filetype filesize videochanel isPremium");
+
+        if (!party) {
+          socket.emit("party:error", { message: "Watch party not found or has ended." });
+          if (callback) callback({ error: "Party not found or ended" });
+          return;
+        }
+
+        const roomName = `party:${partyId}`;
+        socket.join(roomName);
+        socket.partyId = partyId;
+
+        // Update socketId and status for this participant
+        const participantIdx = party.participants.findIndex(
+          (p) => p.user.toString() === user._id.toString()
+        );
+
+        if (participantIdx >= 0) {
+          party.participants[participantIdx].socketId = socket.id;
+          party.participants[participantIdx].isOnline = true;
+          party.participants[participantIdx].name = user.name || user.channelname || "Participant";
+          party.participants[participantIdx].image = user.image || "https://github.com/shadcn.png";
+        } else {
+          party.participants.push({
+            user: user._id,
+            name: user.name || user.channelname || "Participant",
+            image: user.image || "https://github.com/shadcn.png",
+            role: "participant",
+            isOnline: true,
+            socketId: socket.id,
+            audioEnabled: true,
+            videoEnabled: true,
+          });
+        }
+
+        await party.save();
+
+        // Calculate live playback position if video was actively playing
+        let liveCurrentTime = party.playbackState.currentTime || 0;
+        if (party.playbackState.isPlaying && party.playbackState.lastUpdated) {
+          const elapsedSeconds =
+            (Date.now() - new Date(party.playbackState.lastUpdated).getTime()) / 1000;
+          liveCurrentTime += elapsedSeconds;
+        }
+
+        // Get currently connected peers in this room
+        const roomSockets = await io.in(roomName).fetchSockets();
+        const activePeers = roomSockets
+          .filter((s) => s.id !== socket.id)
+          .map((s) => ({
+            socketId: s.id,
+            userId: s.user?._id,
+            name: s.user?.name || s.user?.channelname || "Participant",
+            image: s.user?.image || "https://github.com/shadcn.png",
+          }));
+
+        // Send initial state to the joiner
+        socket.emit("party:init-state", {
+          party,
+          serverTime: Date.now(),
+          liveCurrentTime,
+          isPlaying: party.playbackState.isPlaying,
+          activePeers,
+          isHost: party.host._id.toString() === user._id.toString(),
+        });
+
+        // Broadcast to other participants that a new peer joined
+        socket.to(roomName).emit("party:participant-joined", {
+          socketId: socket.id,
+          userId: user._id,
+          name: user.name || user.channelname || "Participant",
+          image: user.image || "https://github.com/shadcn.png",
+          role: party.host._id.toString() === user._id.toString() ? "host" : "participant",
+        });
+
+        if (callback) callback({ success: true, party });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:join:", err);
+        socket.emit("party:error", { message: "Failed to join room." });
+        if (callback) callback({ error: err.message });
+      }
+    });
+
+    // 2. Playback Synchronization: Play
+    socket.on("party:play", async ({ partyId, currentTime }) => {
+      try {
+        if (!partyId) return;
+        const time = typeof currentTime === "number" ? Math.max(0, currentTime) : 0;
+
+        await WatchParty.updateOne(
+          { partyId, status: "active" },
+          {
+            $set: {
+              "playbackState.isPlaying": true,
+              "playbackState.currentTime": time,
+              "playbackState.lastUpdated": new Date(),
+            },
+          }
+        );
+
+        socket.to(`party:${partyId}`).emit("party:play", {
+          currentTime: time,
+          timestamp: Date.now(),
+          initiatedBy: user.name || "Host",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:play:", err);
+      }
+    });
+
+    // 3. Playback Synchronization: Pause
+    socket.on("party:pause", async ({ partyId, currentTime }) => {
+      try {
+        if (!partyId) return;
+        const time = typeof currentTime === "number" ? Math.max(0, currentTime) : 0;
+
+        await WatchParty.updateOne(
+          { partyId, status: "active" },
+          {
+            $set: {
+              "playbackState.isPlaying": false,
+              "playbackState.currentTime": time,
+              "playbackState.lastUpdated": new Date(),
+            },
+          }
+        );
+
+        socket.to(`party:${partyId}`).emit("party:pause", {
+          currentTime: time,
+          initiatedBy: user.name || "Host",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:pause:", err);
+      }
+    });
+
+    // 4. Playback Synchronization: Seek
+    socket.on("party:seek", async ({ partyId, currentTime }) => {
+      try {
+        if (!partyId) return;
+        const time = typeof currentTime === "number" ? Math.max(0, currentTime) : 0;
+
+        await WatchParty.updateOne(
+          { partyId, status: "active" },
+          {
+            $set: {
+              "playbackState.currentTime": time,
+              "playbackState.lastUpdated": new Date(),
+            },
+          }
+        );
+
+        socket.to(`party:${partyId}`).emit("party:seek", {
+          currentTime: time,
+          initiatedBy: user.name || "Host",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:seek:", err);
+      }
+    });
+
+    // 5. Playback Synchronization: Live State Request
+    socket.on("party:sync-request", async ({ partyId }, callback) => {
+      try {
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party) return;
+
+        let liveCurrentTime = party.playbackState.currentTime || 0;
+        if (party.playbackState.isPlaying && party.playbackState.lastUpdated) {
+          const elapsed =
+            (Date.now() - new Date(party.playbackState.lastUpdated).getTime()) / 1000;
+          liveCurrentTime += elapsed;
+        }
+
+        const syncData = {
+          currentTime: liveCurrentTime,
+          isPlaying: party.playbackState.isPlaying,
+          serverTime: Date.now(),
+        };
+
+        socket.emit("party:sync-response", syncData);
+        if (callback) callback(syncData);
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:sync-request:", err);
+      }
+    });
+
+    // 6. Real-time Chat
+    socket.on("party:chat", async ({ partyId, message }, callback) => {
+      try {
+        if (!partyId || !message || !message.trim()) return;
+
+        const trimmed = message.trim().slice(0, 1000);
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party) return;
+
+        const newMessage = await WatchPartyMessage.create({
+          party: party._id,
+          partyId,
+          sender: user._id,
+          senderName: user.name || user.channelname || "User",
+          senderImage: user.image || "https://github.com/shadcn.png",
+          message: trimmed,
+          type: "user",
+        });
+
+        const chatPayload = {
+          _id: newMessage._id,
+          partyId,
+          sender: user._id,
+          senderName: newMessage.senderName,
+          senderImage: newMessage.senderImage,
+          message: newMessage.message,
+          type: "user",
+          createdAt: newMessage.createdAt,
+        };
+
+        io.in(`party:${partyId}`).emit("party:chat", chatPayload);
+        if (callback) callback({ success: true, message: chatPayload });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:chat:", err);
+        if (callback) callback({ error: "Failed to send message" });
+      }
+    });
+
+    // 7. Media State Broadcast (Mic / Camera toggle)
+    socket.on("party:media-state", ({ partyId, audioEnabled, videoEnabled }) => {
+      if (!partyId) return;
+      socket.to(`party:${partyId}`).emit("party:media-state", {
+        socketId: socket.id,
+        userId: user._id,
+        audioEnabled: !!audioEnabled,
+        videoEnabled: !!videoEnabled,
+      });
+    });
+
+    // 8. WebRTC Signaling: Offer
+    socket.on("webrtc:offer", ({ targetSocketId, offer }) => {
+      if (!targetSocketId || !offer) return;
+      io.to(targetSocketId).emit("webrtc:offer", {
+        senderSocketId: socket.id,
+        senderUser: {
+          _id: user._id,
+          name: user.name || user.channelname || "Participant",
+          image: user.image || "https://github.com/shadcn.png",
+        },
+        offer,
+      });
+    });
+
+    // 9. WebRTC Signaling: Answer
+    socket.on("webrtc:answer", ({ targetSocketId, answer }) => {
+      if (!targetSocketId || !answer) return;
+      io.to(targetSocketId).emit("webrtc:answer", {
+        senderSocketId: socket.id,
+        answer,
+      });
+    });
+
+    // 10. WebRTC Signaling: ICE Candidate
+    socket.on("webrtc:ice-candidate", ({ targetSocketId, candidate }) => {
+      if (!targetSocketId || !candidate) return;
+      io.to(targetSocketId).emit("webrtc:ice-candidate", {
+        senderSocketId: socket.id,
+        candidate,
+      });
+    });
+
+    // 11. Screen Sharing
+    socket.on("party:screen-share-start", async ({ partyId }) => {
+      try {
+        if (!partyId) return;
+        await WatchParty.updateOne(
+          { partyId, status: "active" },
+          { $set: { activeScreenSharer: user._id } }
+        );
+
+        io.in(`party:${partyId}`).emit("party:screen-share-started", {
+          socketId: socket.id,
+          userId: user._id,
+          userName: user.name || "A participant",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in screen-share-start:", err);
+      }
+    });
+
+    socket.on("party:screen-share-stop", async ({ partyId }) => {
+      try {
+        if (!partyId) return;
+        await WatchParty.updateOne(
+          { partyId, status: "active" },
+          { $set: { activeScreenSharer: null } }
+        );
+
+        io.in(`party:${partyId}`).emit("party:screen-share-stopped", {
+          socketId: socket.id,
+          userId: user._id,
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in screen-share-stop:", err);
+      }
+    });
+
+    // 12. Recording (Host only)
+    socket.on("party:recording-start", async ({ partyId }) => {
+      try {
+        if (!partyId) return;
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party || party.host.toString() !== user._id.toString()) return;
+
+        party.isRecording = true;
+        party.recordedBy = user._id;
+        await party.save();
+
+        io.in(`party:${partyId}`).emit("party:recording-started", {
+          hostName: user.name || "Host",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in recording-start:", err);
+      }
+    });
+
+    socket.on("party:recording-stop", async ({ partyId }) => {
+      try {
+        if (!partyId) return;
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party || party.host.toString() !== user._id.toString()) return;
+
+        party.isRecording = false;
+        await party.save();
+
+        io.in(`party:${partyId}`).emit("party:recording-stopped", {});
+      } catch (err) {
+        console.error("[Socket.IO] Error in recording-stop:", err);
+      }
+    });
+
+    // 13. Host Moderation: Kick Participant
+    socket.on("party:kick-participant", async ({ partyId, targetSocketId, targetUserId }) => {
+      try {
+        if (!partyId || !targetUserId) return;
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party || party.host.toString() !== user._id.toString()) return;
+
+        party.participants = party.participants.filter(
+          (p) => p.user.toString() !== targetUserId.toString()
+        );
+        await party.save();
+
+        if (targetSocketId) {
+          io.to(targetSocketId).emit("party:kicked", {
+            message: "You have been removed from the Watch Party by the host.",
+          });
+          const targetSocket = io.sockets.sockets.get(targetSocketId);
+          if (targetSocket) {
+            targetSocket.leave(`party:${partyId}`);
+          }
+        }
+
+        io.in(`party:${partyId}`).emit("party:participant-left", {
+          socketId: targetSocketId,
+          userId: targetUserId,
+          reason: "kicked",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in kick-participant:", err);
+      }
+    });
+
+    // 14. Host Moderation: End Party
+    socket.on("party:end", async ({ partyId }) => {
+      try {
+        if (!partyId) return;
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party || party.host.toString() !== user._id.toString()) return;
+
+        party.status = "ended";
+        party.endedAt = new Date();
+        party.playbackState.isPlaying = false;
+        await party.save();
+
+        io.in(`party:${partyId}`).emit("party:ended", {
+          message: "The host has ended this Watch Party session.",
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:end:", err);
+      }
+    });
+
+    // 15. Disconnection Handler
+    socket.on("disconnect", async () => {
+      console.log(`[Socket.IO] Client disconnected: ${socket.id} (${user?.email})`);
+      if (socket.partyId) {
+        const roomName = `party:${socket.partyId}`;
+        socket.to(roomName).emit("party:participant-left", {
+          socketId: socket.id,
+          userId: user?._id,
+          name: user?.name,
+        });
+
+        try {
+          if (mongoose.connection?.readyState === 1) {
+            await WatchParty.updateOne(
+              { partyId: socket.partyId, "participants.socketId": socket.id },
+              {
+                $set: {
+                  "participants.$.isOnline": false,
+                  "participants.$.leftAt": new Date(),
+                },
+              }
+            );
+          }
+        } catch (dbErr) {
+          console.error("[Socket.IO] DB update on disconnect error:", dbErr);
+        }
+      }
+    });
+  });
+
+  return io;
+};
