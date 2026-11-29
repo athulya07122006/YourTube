@@ -54,6 +54,10 @@ const videochema = new mongoose.Schema(
       default: false,
       index: true,
     },
+    duration: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     timestamps: true,

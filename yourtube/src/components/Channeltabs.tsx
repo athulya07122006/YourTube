@@ -24,7 +24,14 @@ const Channeltabs: React.FC<ChanneltabsProps> = ({
   ];
 
   const tabs = isOwner
-    ? [...baseTabs.slice(0, 2), { id: "downloads", label: "Downloads" }, { id: "settings", label: "Settings" }, ...baseTabs.slice(2)]
+    ? [
+        ...baseTabs.slice(0, 2),
+        { id: "subscribers", label: "Subscribers" },
+        { id: "reported-comments", label: "Reported Comments" },
+        { id: "downloads", label: "Downloads" },
+        { id: "settings", label: "Settings" },
+        ...baseTabs.slice(2),
+      ]
     : baseTabs;
 
   const handleSelect = (tabId: string) => {

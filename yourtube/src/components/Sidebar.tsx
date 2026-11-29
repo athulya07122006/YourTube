@@ -11,6 +11,7 @@ import {
   ReceiptText,
   Settings,
   Users,
+  LayoutDashboard,
 } from "lucide-react";
 import Link from "next/link";
 import React, { useState } from "react";
@@ -47,6 +48,15 @@ const Sidebar = () => {
         {user && (
           <>
             <div className="border-t pt-2 mt-2">
+              <Link href="/studio">
+                <Button
+                  variant="ghost"
+                  className="w-full justify-start text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-950/20 font-medium"
+                >
+                  <LayoutDashboard className="w-5 h-5 mr-3 text-red-600" />
+                  Creator Studio
+                </Button>
+              </Link>
               <Link href="/history">
                 <Button variant="ghost" className="w-full justify-start">
                   <History className="w-5 h-5 mr-3" />

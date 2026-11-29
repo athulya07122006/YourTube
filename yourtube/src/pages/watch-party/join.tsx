@@ -39,12 +39,15 @@ export default function JoinWatchPartyPage() {
       cleanCode = parts[parts.length - 1].replace(/[^a-zA-Z0-9_]/g, "");
     }
 
+    // Discriminate between full partyId (wp_...) and 6-char alphanumeric inviteCode
+    const isWpPartyId = cleanCode.toLowerCase().startsWith("wp_");
+    const payload = isWpPartyId
+      ? { partyId: cleanCode }
+      : { inviteCode: cleanCode.toUpperCase() };
+
     setIsJoining(true);
     try {
-      const res = await axiosInstance.post("/watch-party/join", {
-        inviteCode: cleanCode.toUpperCase(),
-        partyId: cleanCode,
-      });
+      const res = await axiosInstance.post("/watch-party/join", payload);
 
       if (res.data?.success && res.data?.party?.partyId) {
         toast.success("Joining Watch Party...");

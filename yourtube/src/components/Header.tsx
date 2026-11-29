@@ -114,9 +114,14 @@ const Header = () => {
               </DropdownMenuTrigger>
               <DropdownMenuContent className="w-56" align="end" forceMount>
                 {user?.channelname ? (
-                  <DropdownMenuItem asChild>
-                    <Link href={`/channel/${user?._id}`}>Your channel</Link>
-                  </DropdownMenuItem>
+                  <>
+                    <DropdownMenuItem asChild>
+                      <Link href={`/channel/${user?._id}`}>Your channel</Link>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem asChild>
+                      <Link href="/studio">Creator Studio</Link>
+                    </DropdownMenuItem>
+                  </>
                 ) : (
                   <div className="px-2 py-1.5">
                     <Button

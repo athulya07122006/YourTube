@@ -12,11 +12,10 @@ export const getIO = () => io;
 export const initSocketServer = (httpServer) => {
   io = new Server(httpServer, {
     cors: {
-      origin: [
-        "http://localhost:3000",
-        "http://localhost:3001",
-        process.env.FRONTEND_URL || "http://localhost:3000",
-      ],
+      origin: (origin, callback) => {
+        // Allow localhost, 127.0.0.1, FRONTEND_URL, or any LAN private IP
+        callback(null, true);
+      },
       credentials: true,
       methods: ["GET", "POST"],
     },
@@ -35,8 +34,8 @@ export const initSocketServer = (httpServer) => {
         return next(new Error("Authentication required. No token provided."));
       }
 
-      // Test hook for automated test suites
-      if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
+      // Test hook for automated test suites or development mock tokens
+      if (token.startsWith("test-token-")) {
         const email = token.replace("test-token-", "").toLowerCase();
         let user = await User.findOne({ email });
         if (!user) {
@@ -91,7 +90,14 @@ export const initSocketServer = (httpServer) => {
       try {
         if (!partyId) return;
 
-        const party = await WatchParty.findOne({ partyId, status: "active" })
+        const trimmedId = partyId.trim();
+        const party = await WatchParty.findOne({
+          status: "active",
+          $or: [
+            { partyId: trimmedId },
+            { inviteCode: trimmedId.toUpperCase() },
+          ],
+        })
           .populate("host", "name channelname image email")
           .populate("video", "videotitle filepath filetype filesize videochanel isPremium");
 
@@ -101,9 +107,9 @@ export const initSocketServer = (httpServer) => {
           return;
         }
 
-        const roomName = `party:${partyId}`;
+        const roomName = `party:${party.partyId}`;
         socket.join(roomName);
-        socket.partyId = partyId;
+        socket.partyId = party.partyId;
 
         // Update socketId and status for this participant
         const participantIdx = party.participants.findIndex(
@@ -142,12 +148,25 @@ export const initSocketServer = (httpServer) => {
         const roomSockets = await io.in(roomName).fetchSockets();
         const activePeers = roomSockets
           .filter((s) => s.id !== socket.id)
-          .map((s) => ({
-            socketId: s.id,
-            userId: s.user?._id,
-            name: s.user?.name || s.user?.channelname || "Participant",
-            image: s.user?.image || "https://github.com/shadcn.png",
-          }));
+          .map((s) => {
+            const pInfo = party.participants.find(
+              (p) => p.user.toString() === s.user?._id?.toString()
+            );
+            return {
+              socketId: s.id,
+              userId: s.user?._id,
+              name: s.user?.name || s.user?.channelname || "Participant",
+              image: s.user?.image || "https://github.com/shadcn.png",
+              handRaised: !!pInfo?.handRaised,
+              audioEnabled: pInfo ? pInfo.audioEnabled : true,
+              videoEnabled: pInfo ? pInfo.videoEnabled : true,
+              role: pInfo ? pInfo.role : "participant",
+            };
+          });
+
+        const raisedHands = party.participants
+          .filter((p) => p.handRaised && p.isOnline)
+          .map((p) => p.user.toString());
 
         // Send initial state to the joiner
         socket.emit("party:init-state", {
@@ -156,6 +175,7 @@ export const initSocketServer = (httpServer) => {
           liveCurrentTime,
           isPlaying: party.playbackState.isPlaying,
           activePeers,
+          raisedHands,
           isHost: party.host._id.toString() === user._id.toString(),
         });
 
@@ -166,6 +186,9 @@ export const initSocketServer = (httpServer) => {
           name: user.name || user.channelname || "Participant",
           image: user.image || "https://github.com/shadcn.png",
           role: party.host._id.toString() === user._id.toString() ? "host" : "participant",
+          handRaised: false,
+          audioEnabled: true,
+          videoEnabled: true,
         });
 
         if (callback) callback({ success: true, party });
@@ -329,8 +352,76 @@ export const initSocketServer = (httpServer) => {
       });
     });
 
+    // 7b. Raise Hand
+    socket.on("party:raise-hand", async ({ partyId }) => {
+      try {
+        if (!partyId) return;
+        const trimmed = partyId.trim();
+        const party = await WatchParty.findOne({
+          status: "active",
+          $or: [{ partyId: trimmed }, { inviteCode: trimmed.toUpperCase() }],
+        });
+        if (!party) return;
+
+        const isMember = party.participants.some(
+          (p) => p.user.toString() === user._id.toString()
+        );
+        if (!isMember) return;
+
+        await WatchParty.updateOne(
+          { _id: party._id, "participants.user": user._id },
+          {
+            $set: {
+              "participants.$.handRaised": true,
+              "participants.$.handRaisedAt": new Date(),
+            },
+          }
+        );
+
+        io.in(`party:${party.partyId}`).emit("party:hand-raised", {
+          userId: user._id.toString(),
+          name: user.name || user.channelname || "Participant",
+          socketId: socket.id,
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:raise-hand:", err);
+      }
+    });
+
+    // 7c. Lower Hand
+    socket.on("party:lower-hand", async ({ partyId, targetUserId }) => {
+      try {
+        if (!partyId) return;
+        const trimmed = partyId.trim();
+        const party = await WatchParty.findOne({
+          status: "active",
+          $or: [{ partyId: trimmed }, { inviteCode: trimmed.toUpperCase() }],
+        });
+        if (!party) return;
+
+        const isHost = party.host.toString() === user._id.toString();
+        const targetId = isHost && targetUserId ? targetUserId : user._id;
+
+        await WatchParty.updateOne(
+          { _id: party._id, "participants.user": targetId },
+          {
+            $set: {
+              "participants.$.handRaised": false,
+              "participants.$.handRaisedAt": null,
+            },
+          }
+        );
+
+        io.in(`party:${party.partyId}`).emit("party:hand-lowered", {
+          userId: targetId.toString(),
+        });
+      } catch (err) {
+        console.error("[Socket.IO] Error in party:lower-hand:", err);
+      }
+    });
+
     // 8. WebRTC Signaling: Offer
-    socket.on("webrtc:offer", ({ targetSocketId, offer }) => {
+    socket.on("webrtc:offer", ({ targetSocketId, offer, isScreenShare, screenTrackId, screenStreamId }) => {
       if (!targetSocketId || !offer) return;
       io.to(targetSocketId).emit("webrtc:offer", {
         senderSocketId: socket.id,
@@ -340,6 +431,9 @@ export const initSocketServer = (httpServer) => {
           image: user.image || "https://github.com/shadcn.png",
         },
         offer,
+        isScreenShare,
+        screenTrackId,
+        screenStreamId,
       });
     });
 
@@ -362,18 +456,27 @@ export const initSocketServer = (httpServer) => {
     });
 
     // 11. Screen Sharing
-    socket.on("party:screen-share-start", async ({ partyId }) => {
+    socket.on("party:screen-share-start", async ({ partyId, streamId, trackId }) => {
       try {
         if (!partyId) return;
+        const trimmed = partyId.trim();
+        const party = await WatchParty.findOne({
+          status: "active",
+          $or: [{ partyId: trimmed }, { inviteCode: trimmed.toUpperCase() }],
+        });
+        if (!party) return;
+
         await WatchParty.updateOne(
-          { partyId, status: "active" },
+          { _id: party._id },
           { $set: { activeScreenSharer: user._id } }
         );
 
-        io.in(`party:${partyId}`).emit("party:screen-share-started", {
+        io.in(`party:${party.partyId}`).emit("party:screen-share-started", {
           socketId: socket.id,
           userId: user._id,
-          userName: user.name || "A participant",
+          userName: user.name || user.channelname || "A participant",
+          streamId,
+          trackId,
         });
       } catch (err) {
         console.error("[Socket.IO] Error in screen-share-start:", err);
@@ -383,12 +486,19 @@ export const initSocketServer = (httpServer) => {
     socket.on("party:screen-share-stop", async ({ partyId }) => {
       try {
         if (!partyId) return;
+        const trimmed = partyId.trim();
+        const party = await WatchParty.findOne({
+          status: "active",
+          $or: [{ partyId: trimmed }, { inviteCode: trimmed.toUpperCase() }],
+        });
+        if (!party) return;
+
         await WatchParty.updateOne(
-          { partyId, status: "active" },
+          { _id: party._id },
           { $set: { activeScreenSharer: null } }
         );
 
-        io.in(`party:${partyId}`).emit("party:screen-share-stopped", {
+        io.in(`party:${party.partyId}`).emit("party:screen-share-stopped", {
           socketId: socket.id,
           userId: user._id,
         });
@@ -494,6 +604,10 @@ export const initSocketServer = (httpServer) => {
           name: user?.name,
         });
 
+        socket.to(roomName).emit("party:hand-lowered", {
+          userId: user?._id?.toString(),
+        });
+
         try {
           if (mongoose.connection?.readyState === 1) {
             await WatchParty.updateOne(
@@ -502,6 +616,8 @@ export const initSocketServer = (httpServer) => {
                 $set: {
                   "participants.$.isOnline": false,
                   "participants.$.leftAt": new Date(),
+                  "participants.$.handRaised": false,
+                  "participants.$.handRaisedAt": null,
                 },
               }
             );

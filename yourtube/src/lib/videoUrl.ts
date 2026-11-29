@@ -13,8 +13,17 @@ export function getVideoUrl(filepath?: string): string {
     return encodeURI(normalized);
   }
 
-  const backendBase =
+  let backendBase =
     process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:5000";
+
+  // Dynamic LAN fallback for multi-device access (e.g. testing across Laptop & PC)
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host && host !== "localhost" && host !== "127.0.0.1") {
+      backendBase = `http://${host}:5000`;
+    }
+  }
+
   const cleanPath = normalized.startsWith("/")
     ? normalized.slice(1)
     : normalized;

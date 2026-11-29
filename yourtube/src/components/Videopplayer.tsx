@@ -25,11 +25,39 @@ import {
   Sparkles,
   ArrowRight,
   Check,
+  ExternalLink,
 } from "lucide-react";
 import { getVideoUrl, getVideoThumbnailUrl } from "@/lib/videoUrl";
 import axiosInstance from "@/lib/axiosinstance";
 import { Button } from "./ui/button";
 import Link from "next/link";
+
+interface AdPayload {
+  id: string;
+  type: "pre-roll" | "mid-roll";
+  title: string;
+  advertiser: string;
+  duration: number;
+  videoUrl: string;
+  clickThroughUrl?: string;
+  callToAction?: string;
+  skipOffset: number;
+  sponsorBadge?: string;
+}
+
+interface AdDecisionResponse {
+  success: boolean;
+  plan: string;
+  adFree: boolean;
+  shouldShowAds: boolean;
+  preRoll?: AdPayload | null;
+  midRoll?: AdPayload | null;
+  config?: {
+    skipOffsetSeconds: number;
+    minVideoDurationForMidRoll: number;
+    midRollTriggerPercent: number;
+  };
+}
 
 interface VideoPlayerProps {
   video: {
@@ -118,6 +146,23 @@ export default function VideoPlayer({
     watchedSeconds: number;
   } | null>(null);
 
+  // Advertisement Engine State (Plan-Based Control)
+  const [isAdPlaying, setIsAdPlaying] = useState(false);
+  const [currentAd, setCurrentAd] = useState<AdPayload | null>(null);
+  const [pendingMidRoll, setPendingMidRoll] = useState<AdPayload | null>(null);
+  const [midRollTriggered, setMidRollTriggered] = useState(false);
+  const [adCurrentTime, setAdCurrentTime] = useState(0);
+  const [adDuration, setAdDuration] = useState(15);
+  const [canSkipAd, setCanSkipAd] = useState(false);
+  const [skipCountdown, setSkipCountdown] = useState(5);
+  const [isAdMuted, setIsAdMuted] = useState(false);
+  const [adDecisionLoaded, setAdDecisionLoaded] = useState(false);
+  const [userEffectivePlan, setUserEffectivePlan] = useState<string>("free");
+  const [isAdFreePlan, setIsAdFreePlan] = useState(false);
+
+  const adVideoRef = useRef<HTMLVideoElement>(null);
+  const preRollStartedRef = useRef(false);
+
   const videoSrc = getVideoUrl(video?.filepath);
 
   // Trigger transient center or corner gesture animations
@@ -178,6 +223,75 @@ export default function VideoPlayer({
     setIsLimitReached(false);
     setLimitData(null);
     setUpNextCountdown(null);
+
+    // Advertisement state reset
+    setIsAdPlaying(false);
+    setCurrentAd(null);
+    setPendingMidRoll(null);
+    setMidRollTriggered(false);
+    setAdCurrentTime(0);
+    setAdDuration(15);
+    setCanSkipAd(false);
+    setSkipCountdown(5);
+    setAdDecisionLoaded(false);
+    preRollStartedRef.current = false;
+  }, [video?._id, retryKey]);
+
+  // Fetch authoritative ad decision from backend based on video and active subscription
+  useEffect(() => {
+    if (!video?._id) return;
+
+    let isMounted = true;
+    const fetchAdDecision = async () => {
+      try {
+        const res = await axiosInstance.get(`/video/${video._id}/ad-decision`);
+        if (!isMounted) return;
+
+        const data: AdDecisionResponse = res.data;
+        setAdDecisionLoaded(true);
+        setUserEffectivePlan(data.plan || "free");
+        setIsAdFreePlan(!!data.adFree);
+
+        if (data.shouldShowAds && data.preRoll && !preRollStartedRef.current) {
+          preRollStartedRef.current = true;
+          setCurrentAd(data.preRoll);
+          setIsAdPlaying(true);
+          setCanSkipAd(false);
+          const skipSec =
+            data.preRoll.skipOffset || data.config?.skipOffsetSeconds || 5;
+          setSkipCountdown(skipSec);
+          if (data.midRoll) {
+            setPendingMidRoll(data.midRoll);
+          }
+
+          // Record ad impression start
+          axiosInstance
+            .post(`/video/${video._id}/ad-impression`, {
+              adId: data.preRoll.id,
+              event: "start",
+              type: "pre-roll",
+            })
+            .catch(() => {});
+        } else {
+          // Ad-free tier (Silver/Gold) or un-monetized
+          setIsAdPlaying(false);
+          setCurrentAd(null);
+          setPendingMidRoll(null);
+        }
+      } catch (err) {
+        console.warn("[VideoPlayer] Could not fetch ad decision:", err);
+        if (isMounted) {
+          setAdDecisionLoaded(true);
+          setIsAdPlaying(false);
+        }
+      }
+    };
+
+    fetchAdDecision();
+
+    return () => {
+      isMounted = false;
+    };
   }, [video?._id, retryKey]);
 
   // Fullscreen change listener
@@ -202,18 +316,119 @@ export default function VideoPlayer({
     };
   }, []);
 
+  // Finish or skip current advertisement and resume main video seamlessly
+  const finishAdPlayback = useCallback(() => {
+    setIsAdPlaying(false);
+    setCurrentAd(null);
+    setAdCurrentTime(0);
+    setCanSkipAd(false);
+
+    // Seamlessly start / resume main video
+    if (videoRef.current) {
+      videoRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch((err) => {
+          console.warn("[VideoPlayer] Main video play failed after ad:", err);
+        });
+    }
+  }, []);
+
+  const skipCurrentAd = useCallback(() => {
+    if (!canSkipAd && skipCountdown > 0) return;
+    if (adVideoRef.current) {
+      adVideoRef.current.pause();
+    }
+    if (currentAd && video?._id) {
+      axiosInstance
+        .post(`/video/${video._id}/ad-impression`, {
+          adId: currentAd.id,
+          event: "skip",
+          type: currentAd.type,
+        })
+        .catch(() => {});
+    }
+    finishAdPlayback();
+  }, [canSkipAd, skipCountdown, currentAd, video?._id, finishAdPlayback]);
+
+  const handleAdEnded = useCallback(() => {
+    if (currentAd && video?._id) {
+      axiosInstance
+        .post(`/video/${video._id}/ad-impression`, {
+          adId: currentAd.id,
+          event: "complete",
+          type: currentAd.type,
+        })
+        .catch(() => {});
+    }
+    finishAdPlayback();
+  }, [currentAd, video?._id, finishAdPlayback]);
+
+  const handleAdTimeUpdate = useCallback(() => {
+    const adEl = adVideoRef.current;
+    if (!adEl) return;
+    setAdCurrentTime(adEl.currentTime);
+
+    const skipOffset = currentAd?.skipOffset || 5;
+    const remaining = Math.max(0, Math.ceil(skipOffset - adEl.currentTime));
+    setSkipCountdown(remaining);
+    if (remaining === 0 && !canSkipAd) {
+      setCanSkipAd(true);
+    }
+  }, [currentAd, canSkipAd]);
+
+  const handleAdLoadedMetadata = useCallback(() => {
+    const adEl = adVideoRef.current;
+    if (adEl && adEl.duration) {
+      setAdDuration(adEl.duration);
+    }
+    if (adEl) {
+      adEl.volume = volume;
+      adEl.muted = isAdMuted || isMuted;
+      adEl.play().catch((err) => {
+        console.warn(
+          "[VideoPlayer] Ad auto-play blocked by browser policy:",
+          err
+        );
+      });
+    }
+  }, [volume, isAdMuted, isMuted]);
+
+  const toggleAdMute = useCallback(() => {
+    const adEl = adVideoRef.current;
+    if (!adEl) return;
+    const next = !isAdMuted;
+    setIsAdMuted(next);
+    adEl.muted = next;
+  }, [isAdMuted]);
+
+  const handleAdClickThrough = useCallback(() => {
+    if (!currentAd) return;
+    if (video?._id) {
+      axiosInstance
+        .post(`/video/${video._id}/ad-impression`, {
+          adId: currentAd.id,
+          event: "click",
+          type: currentAd.type,
+        })
+        .catch(() => {});
+    }
+    const targetUrl = currentAd.clickThroughUrl || "/premium";
+    window.open(targetUrl, "_blank");
+  }, [currentAd, video?._id]);
+
   // Controls auto-hide timer
   const scheduleHideControls = useCallback(() => {
     if (hideControlsTimerRef.current) {
       clearTimeout(hideControlsTimerRef.current);
     }
-    // Only auto-hide if video is playing and not seeking/paused
-    if (isPlaying && !isSeeking && !isLimitReached) {
+    // Only auto-hide if video is playing, not seeking, not limit reached, and not showing an ad
+    if (isPlaying && !isSeeking && !isLimitReached && !isAdPlaying) {
       hideControlsTimerRef.current = setTimeout(() => {
         setIsControlsVisible(false);
       }, 2800);
     }
-  }, [isPlaying, isSeeking, isLimitReached]);
+  }, [isPlaying, isSeeking, isLimitReached, isAdPlaying]);
 
   const handleUserActivity = useCallback(() => {
     setIsControlsVisible(true);
@@ -358,6 +573,25 @@ export default function VideoPlayer({
         return;
       }
 
+      // If advertisement is actively playing, control the ad engine
+      if (isAdPlaying) {
+        if (e.key === " " || e.key === "k" || e.key === "K") {
+          e.preventDefault();
+          const adEl = adVideoRef.current;
+          if (adEl) {
+            if (adEl.paused) adEl.play().catch(() => {});
+            else adEl.pause();
+          }
+        } else if (e.key === "m" || e.key === "M") {
+          e.preventDefault();
+          toggleAdMute();
+        } else if (e.key === "f" || e.key === "F") {
+          e.preventDefault();
+          toggleFullscreen();
+        }
+        return;
+      }
+
       switch (e.key) {
         case " ":
         case "k":
@@ -402,7 +636,16 @@ export default function VideoPlayer({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [togglePlay, seekRelative, volume, setVolumeLevel, toggleMute, toggleFullscreen]);
+  }, [
+    isAdPlaying,
+    togglePlay,
+    seekRelative,
+    volume,
+    setVolumeLevel,
+    toggleMute,
+    toggleFullscreen,
+    toggleAdMute,
+  ]);
 
   // Video Events
   const handleLoadedMetadata = () => {
@@ -417,6 +660,34 @@ export default function VideoPlayer({
     const videoEl = videoRef.current;
     if (videoEl && !isSeeking) {
       setCurrentTime(videoEl.currentTime);
+
+      // Mid-roll ad trigger: when video reaches 50% mark and duration >= 180s for non-ad-free users
+      if (
+        pendingMidRoll &&
+        !midRollTriggered &&
+        videoEl.duration >= 180 &&
+        videoEl.currentTime >= videoEl.duration * 0.5
+      ) {
+        setMidRollTriggered(true);
+        videoEl.pause();
+        setIsPlaying(false);
+        setCurrentAd(pendingMidRoll);
+        setIsAdPlaying(true);
+        setCanSkipAd(false);
+        setSkipCountdown(pendingMidRoll.skipOffset || 5);
+        setPendingMidRoll(null);
+
+        if (video?._id) {
+          axiosInstance
+            .post(`/video/${video._id}/ad-impression`, {
+              adId: pendingMidRoll.id,
+              event: "start",
+              type: "mid-roll",
+            })
+            .catch(() => {});
+        }
+        return;
+      }
 
       // Calculate buffered percentage
       if (videoEl.buffered.length > 0 && videoEl.duration > 0) {
@@ -694,14 +965,16 @@ export default function VideoPlayer({
       />
 
       {/* Touch & Click Interaction Layer (Over video, under controls) */}
-      <div
-        className="absolute inset-0 z-10"
-        onClick={togglePlay}
-        onTouchEnd={handleTouchEndVideo}
-      />
+      {!isAdPlaying && (
+        <div
+          className="absolute inset-0 z-10"
+          onClick={togglePlay}
+          onTouchEnd={handleTouchEndVideo}
+        />
+      )}
 
       {/* Loading Spinner */}
-      {isLoading && !hasError && (
+      {isLoading && !hasError && !isAdPlaying && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-black/40 pointer-events-none">
           <Loader2 className="w-12 h-12 text-red-600 animate-spin mb-2" />
           <span className="text-white text-xs font-medium tracking-wide">
@@ -711,7 +984,7 @@ export default function VideoPlayer({
       )}
 
       {/* Buffering Indicator */}
-      {isBuffering && !isLoading && !hasError && (
+      {isBuffering && !isLoading && !hasError && !isAdPlaying && (
         <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/20 pointer-events-none">
           <div className="p-3 rounded-full bg-black/70 backdrop-blur-sm">
             <Loader2 className="w-10 h-10 text-white animate-spin" />
@@ -720,7 +993,7 @@ export default function VideoPlayer({
       )}
 
       {/* Mobile Gesture Visual Animations (-10s / +10s / Play / Pause) */}
-      {gestureIndicator && (
+      {gestureIndicator && !isAdPlaying && (
         <div className="absolute inset-0 z-20 pointer-events-none flex items-center justify-center">
           {gestureIndicator.type === "backward" && (
             <div className="absolute left-8 sm:left-16 flex flex-col items-center justify-center w-20 h-20 rounded-full bg-black/70 backdrop-blur-md text-white animate-in zoom-in-75 duration-200">
@@ -846,8 +1119,118 @@ export default function VideoPlayer({
         </div>
       )}
 
+      {/* Plan-Controlled Advertisement Layer */}
+      {isAdPlaying && currentAd && (
+        <div className="absolute inset-0 z-25 bg-black flex flex-col justify-between overflow-hidden">
+          {/* Ad Video Stream */}
+          <video
+            ref={adVideoRef}
+            src={getVideoUrl(currentAd.videoUrl)}
+            className="w-full h-full object-contain cursor-pointer"
+            playsInline
+            preload="auto"
+            onLoadedMetadata={handleAdLoadedMetadata}
+            onTimeUpdate={handleAdTimeUpdate}
+            onEnded={handleAdEnded}
+            onClick={handleAdClickThrough}
+          />
+
+          {/* Top Ad HUD Header */}
+          <div className="absolute top-0 inset-x-0 p-3 sm:p-4 bg-gradient-to-b from-black/85 via-black/40 to-transparent flex items-center justify-between pointer-events-auto">
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500 text-black tracking-wide uppercase shadow-sm">
+                {currentAd.sponsorBadge || "Ad"}
+              </span>
+              <span className="text-white text-xs sm:text-sm font-semibold truncate max-w-[200px] sm:max-w-xs drop-shadow">
+                {currentAd.title}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-gray-300 font-mono">
+                {adDuration > 0
+                  ? `0:${Math.max(0, Math.floor(adDuration - adCurrentTime)).toString().padStart(2, "0")}`
+                  : ""}
+              </span>
+              <button
+                type="button"
+                onClick={handleAdClickThrough}
+                className="text-xs text-amber-400 hover:text-amber-300 underline underline-offset-2 flex items-center gap-1 font-medium"
+              >
+                <span>Learn more</span>
+                <ExternalLink className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          {/* Bottom Ad Action Bar */}
+          <div className="absolute bottom-0 inset-x-0 p-3 sm:p-4 bg-gradient-to-t from-black/95 via-black/60 to-transparent flex flex-col gap-2 pointer-events-auto">
+            {/* Amber Ad Progress Bar */}
+            <div className="w-full h-1 bg-white/20 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-amber-400 transition-all duration-150"
+                style={{
+                  width: `${
+                    adDuration > 0 ? (adCurrentTime / adDuration) * 100 : 0
+                  }%`,
+                }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              {/* Left: Sponsor Call To Action & Mute Toggle */}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={toggleAdMute}
+                  aria-label={isAdMuted ? "Unmute ad" : "Mute ad"}
+                  className="p-1.5 rounded-full bg-black/60 hover:bg-black/80 text-white transition-colors border border-white/20"
+                >
+                  {isAdMuted ? (
+                    <VolumeX className="w-4 h-4 text-red-400" />
+                  ) : (
+                    <Volume2 className="w-4 h-4" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleAdClickThrough}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-white/95 hover:bg-white text-black font-semibold text-xs transition-all shadow-md active:scale-95"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-600 fill-amber-600" />
+                  <span>{currentAd.callToAction || "Go Ad-Free"}</span>
+                  <ArrowRight className="w-3.5 h-3.5 ml-0.5" />
+                </button>
+              </div>
+
+              {/* Right: Skip Ad Control */}
+              <div>
+                {canSkipAd ? (
+                  <button
+                    type="button"
+                    onClick={skipCurrentAd}
+                    className="group flex items-center gap-2 px-4 py-2 rounded-md bg-black/85 hover:bg-black text-white border border-white/40 hover:border-white font-semibold text-xs sm:text-sm transition-all shadow-lg active:scale-95 cursor-pointer"
+                  >
+                    <span>Skip Ad</span>
+                    <ArrowRight className="w-4 h-4 group-hover:translate-x-0.5 transition-transform" />
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2 px-3 py-1.5 rounded-md bg-black/75 text-gray-300 border border-white/10 text-xs font-mono">
+                    <span>Skip ad in</span>
+                    <span className="font-bold text-white px-1.5 py-0.5 rounded bg-white/20">
+                      {skipCountdown}s
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Custom Controls Bar */}
-      {!hasError && !isLimitReached && (
+      {!hasError && !isLimitReached && !isAdPlaying && (
         <div
           role="toolbar"
           aria-label="Video playback controls"

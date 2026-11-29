@@ -104,9 +104,10 @@ const LANGUAGE_LABELS: Record<string, string> = {
 const REPORT_REASONS = [
   { id: "harassment_bullying", label: "Harassment or bullying" },
   { id: "hate_speech", label: "Hate speech" },
+  { id: "abusive_language", label: "Abusive or offensive language" },
   { id: "spam_misleading", label: "Spam or misleading content" },
-  { id: "inappropriate_content", label: "Inappropriate content" },
-  { id: "threats_harmful", label: "Threats or harmful content" },
+  { id: "sexual_inappropriate", label: "Sexual or inappropriate content" },
+  { id: "threats_violence", label: "Threats or violence" },
   { id: "other", label: "Other" },
 ];
 

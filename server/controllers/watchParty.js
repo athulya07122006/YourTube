@@ -126,14 +126,25 @@ export const joinParty = async (req, res) => {
       return res.status(400).json({ message: "Invite code or party ID is required." });
     }
 
-    const query = { status: "active" };
-    if (partyId) {
-      query.partyId = partyId.trim();
-    } else if (inviteCode) {
-      query.inviteCode = inviteCode.trim().toUpperCase();
+    // Build conditions supporting either partyId, inviteCode, or both (via $or)
+    const conditions = [];
+    if (partyId && typeof partyId === "string" && partyId.trim()) {
+      const trimmedPartyId = partyId.trim();
+      conditions.push({ partyId: trimmedPartyId });
+      // If partyId was passed as a 6-char invite code, also check inviteCode
+      conditions.push({ inviteCode: trimmedPartyId.toUpperCase() });
+    }
+    if (inviteCode && typeof inviteCode === "string" && inviteCode.trim()) {
+      const trimmedInviteCode = inviteCode.trim().toUpperCase();
+      conditions.push({ inviteCode: trimmedInviteCode });
+      // In case inviteCode was passed as a partyId
+      conditions.push({ partyId: trimmedInviteCode });
     }
 
-    const party = await WatchParty.findOne(query)
+    const party = await WatchParty.findOne({
+      status: "active",
+      $or: conditions,
+    })
       .populate("host", "name channelname image email")
       .populate("video", "videotitle filepath filetype filesize videochanel isPremium");
 
@@ -196,7 +207,13 @@ export const getParty = async (req, res) => {
       return res.status(400).json({ message: "Party ID is required." });
     }
 
-    const party = await WatchParty.findOne({ partyId })
+    const trimmed = partyId.trim();
+    const party = await WatchParty.findOne({
+      $or: [
+        { partyId: trimmed },
+        { inviteCode: trimmed.toUpperCase() },
+      ],
+    })
       .populate("host", "name channelname image email")
       .populate("video", "videotitle filepath filetype filesize videochanel isPremium");
 

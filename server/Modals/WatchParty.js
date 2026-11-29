@@ -44,6 +44,14 @@ const participantSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    handRaised: {
+      type: Boolean,
+      default: false,
+    },
+    handRaisedAt: {
+      type: Date,
+      default: null,
+    },
   },
   { _id: false }
 );

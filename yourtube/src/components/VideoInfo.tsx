@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Avatar, AvatarFallback } from "./ui/avatar";
+import Link from "next/link";
+import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { Button } from "./ui/button";
 import {
   Clock,
@@ -47,6 +48,23 @@ const VideoInfo = ({ video }: any) => {
   const [isUpgradeModalOpen, setIsUpgradeModalOpen] = useState(false);
   const [isCreatingParty, setIsCreatingParty] = useState(false);
 
+  // Subscription state
+  const channelId =
+    typeof video?.uploader === "object"
+      ? video?.uploader?._id
+      : video?.uploader;
+  const channelName =
+    video?.videochanel ||
+    (typeof video?.uploader === "object"
+      ? video?.uploader?.channelname || video?.uploader?.name
+      : null) ||
+    "Creator Channel";
+
+  const [isSubscribed, setIsSubscribed] = useState(false);
+  const [subscriberCount, setSubscriberCount] = useState<number>(0);
+  const [isSubscriptionLoading, setIsSubscriptionLoading] = useState(false);
+  const [isUnsubDialogOpen, setIsUnsubDialogOpen] = useState(false);
+
   const { user, handlegooglesignin } = useUser();
   const router = useRouter();
 
@@ -55,6 +73,90 @@ const VideoInfo = ({ video }: any) => {
     setLikes(video?.Like || 0);
     setDownloadCount(video?.downloadCount || 0);
   }, [video?.Like, video?.downloadCount]);
+
+  // Fetch subscription status for this channel
+  useEffect(() => {
+    if (!channelId) return;
+
+    let isMounted = true;
+    const fetchSubStatus = async () => {
+      try {
+        const res = await axiosInstance.get(
+          `/subscription/status/${channelId}`
+        );
+        if (isMounted && res.data) {
+          setIsSubscribed(!!res.data.isSubscribed);
+          setSubscriberCount(res.data.subscriberCount || 0);
+        }
+      } catch (err) {
+        console.error("Error fetching subscription status:", err);
+      }
+    };
+
+    fetchSubStatus();
+    return () => {
+      isMounted = false;
+    };
+  }, [channelId, user?._id]);
+
+  const handleSubscribeToggle = async () => {
+    if (!user?._id) {
+      toast.info("Please sign in to subscribe to this channel.", {
+        action: {
+          label: "Sign In",
+          onClick: () => handlegooglesignin(),
+        },
+      });
+      return;
+    }
+
+    if (!channelId) return;
+
+    if (user._id === channelId) {
+      toast.info("You cannot subscribe to your own channel.");
+      return;
+    }
+
+    if (isSubscribed) {
+      setIsUnsubDialogOpen(true);
+      return;
+    }
+
+    setIsSubscriptionLoading(true);
+    try {
+      const res = await axiosInstance.post(`/subscription/${channelId}`);
+      if (res.data?.success) {
+        setIsSubscribed(true);
+        setSubscriberCount(res.data.subscriberCount);
+        toast.success(`Subscribed to ${channelName}!`);
+      }
+    } catch (err: any) {
+      console.error("Subscribe error:", err);
+      toast.error(err.response?.data?.message || "Failed to subscribe.");
+    } finally {
+      setIsSubscriptionLoading(false);
+    }
+  };
+
+  const confirmUnsubscribe = async () => {
+    setIsUnsubDialogOpen(false);
+    if (!channelId) return;
+
+    setIsSubscriptionLoading(true);
+    try {
+      const res = await axiosInstance.delete(`/subscription/${channelId}`);
+      if (res.data?.success) {
+        setIsSubscribed(false);
+        setSubscriberCount(res.data.subscriberCount);
+        toast.info(`Unsubscribed from ${channelName}.`);
+      }
+    } catch (err: any) {
+      console.error("Unsubscribe error:", err);
+      toast.error(err.response?.data?.message || "Failed to unsubscribe.");
+    } finally {
+      setIsSubscriptionLoading(false);
+    }
+  };
 
   // Fetch download quota status for logged-in user
   const fetchQuotaStatus = async () => {
@@ -328,16 +430,59 @@ const VideoInfo = ({ video }: any) => {
 
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <Avatar className="w-10 h-10">
-            <AvatarFallback>{video?.videochanel?.[0] || "C"}</AvatarFallback>
-          </Avatar>
+          <Link href={channelId ? `/channel/${channelId}` : "#"}>
+            <Avatar className="w-10 h-10 cursor-pointer hover:opacity-90 transition-opacity">
+              {typeof video?.uploader === "object" && video?.uploader?.image && (
+                <AvatarImage src={video.uploader.image} />
+              )}
+              <AvatarFallback className="bg-red-100 text-red-700 font-bold">
+                {channelName?.[0]?.toUpperCase() || "C"}
+              </AvatarFallback>
+            </Avatar>
+          </Link>
           <div>
-            <h3 className="font-medium">{video?.videochanel}</h3>
-            <p className="text-sm text-gray-600">Creator Channel</p>
+            <Link href={channelId ? `/channel/${channelId}` : "#"}>
+              <h3 className="font-medium hover:underline cursor-pointer">
+                {channelName}
+              </h3>
+            </Link>
+            <p className="text-xs text-gray-500">
+              {subscriberCount.toLocaleString()}{" "}
+              {subscriberCount === 1 ? "subscriber" : "subscribers"}
+            </p>
           </div>
-          <Button className="ml-4" variant="outline">
-            Subscribe
-          </Button>
+
+          {/* Interactive Subscribe Button with Real-time Count & Persistence */}
+          {user?._id && channelId && user._id === channelId ? (
+            <Link href={`/channel/${channelId}`}>
+              <Button
+                size="sm"
+                variant="outline"
+                className="ml-2 rounded-full text-xs text-gray-600 border-gray-300"
+              >
+                Your Channel
+              </Button>
+            </Link>
+          ) : (
+            <Button
+              size="sm"
+              disabled={isSubscriptionLoading}
+              onClick={handleSubscribeToggle}
+              variant={isSubscribed ? "outline" : "default"}
+              className={`ml-2 rounded-full font-medium transition-all text-xs px-4 ${
+                isSubscribed
+                  ? "bg-gray-100 dark:bg-gray-800 text-gray-800 dark:text-gray-200 border-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700"
+                  : "bg-red-600 hover:bg-red-700 text-white shadow-sm"
+              }`}
+            >
+              {isSubscriptionLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
+              ) : isSubscribed ? (
+                <CheckCircle className="w-3.5 h-3.5 mr-1 text-green-600" />
+              ) : null}
+              {isSubscribed ? "Subscribed" : "Subscribe"}
+            </Button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -529,6 +674,34 @@ const VideoInfo = ({ video }: any) => {
             >
               <Sparkles className="w-4 h-4 mr-2" />
               Upgrade to Premium
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Unsubscribe Confirmation Dialog */}
+      <Dialog open={isUnsubDialogOpen} onOpenChange={setIsUnsubDialogOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Unsubscribe from {channelName}?</DialogTitle>
+            <DialogDescription>
+              You will no longer receive updates or see this channel in your subscriptions feed.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="flex gap-2 justify-end pt-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setIsUnsubDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={confirmUnsubscribe}
+            >
+              Unsubscribe
             </Button>
           </DialogFooter>
         </DialogContent>

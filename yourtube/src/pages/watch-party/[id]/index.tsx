@@ -32,6 +32,7 @@ import {
   Loader2,
   Sparkles,
   Crown,
+  Hand,
 } from "lucide-react";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
@@ -109,9 +110,20 @@ export default function WatchPartyRoomPage() {
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
 
-  // WebRTC Mesh Peers
+  // WebRTC Mesh Peers & Screen Sharing Senders
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const screenSendersRef = useRef<Map<string, RTCRtpSender>>(new Map());
+  const screenShareInfoRef = useRef<{
+    socketId?: string;
+    userId?: string;
+    userName?: string;
+    streamId?: string;
+    trackId?: string;
+  } | null>(null);
+
   const [remotePeers, setRemotePeers] = useState<
     Array<{
       socketId: string;
@@ -121,8 +133,13 @@ export default function WatchPartyRoomPage() {
       stream?: MediaStream;
       audioEnabled?: boolean;
       videoEnabled?: boolean;
+      handRaised?: boolean;
     }>
   >([]);
+
+  // Raise Hand state
+  const [isHandRaised, setIsHandRaised] = useState(false);
+  const [raisedHands, setRaisedHands] = useState<Set<string>>(new Set());
 
   // Socket instance
   const socketRef = useRef<Socket | null>(null);
@@ -131,6 +148,36 @@ export default function WatchPartyRoomPage() {
 
   const isHost =
     party && user?._id && party.host?._id?.toString() === user._id.toString();
+
+  // Deduplicated active participants list (Host + all Guests)
+  const activeParticipants = React.useMemo(() => {
+    if (!party?.participants) return [];
+    const onlineList = party.participants.filter(
+      (p: any) => p.isOnline !== false
+    );
+    const seen = new Set<string>();
+    const deduped: any[] = [];
+    for (const p of onlineList) {
+      const uid = p.user?.toString() || p._id?.toString();
+      if (uid && !seen.has(uid)) {
+        seen.add(uid);
+        deduped.push(p);
+      }
+    }
+    if (user?._id && !seen.has(user._id.toString())) {
+      deduped.push({
+        user: user._id,
+        name: user.name || user.channelname || "You",
+        image: user.image,
+        role: isHost ? "host" : "participant",
+        isOnline: true,
+        handRaised: isHandRaised,
+        audioEnabled: audioEnabled,
+        videoEnabled: videoEnabled,
+      });
+    }
+    return deduped;
+  }, [party?.participants, user?._id, user?.name, user?.channelname, user?.image, isHost, isHandRaised, audioEnabled, videoEnabled]);
 
   // Scroll chat down
   const scrollToBottom = () => {
@@ -248,6 +295,19 @@ export default function WatchPartyRoomPage() {
         });
       }
 
+      // If we are currently sharing screen, attach the screen track as well
+      if (screenStreamRef.current && isScreenSharing) {
+        const screenTrack = screenStreamRef.current.getVideoTracks()[0];
+        if (screenTrack) {
+          try {
+            const sender = pc.addTrack(screenTrack, screenStreamRef.current);
+            screenSendersRef.current.set(remoteSocketId, sender);
+          } catch (e) {
+            console.warn("[WebRTC] Error adding screen track to new peer:", e);
+          }
+        }
+      }
+
       // Handle ICE Candidates
       pc.onicecandidate = (event) => {
         if (event.candidate && socketRef.current) {
@@ -258,14 +318,30 @@ export default function WatchPartyRoomPage() {
         }
       };
 
-      // Handle Incoming Remote Stream
+      // Handle Incoming Remote Tracks / Streams
       pc.ontrack = (event) => {
-        const remoteStream = event.streams[0];
+        const incomingStream = event.streams[0];
+        const incomingTrack = event.track;
+
+        // Detect if this incoming track is a screen sharing track
+        const isScreen =
+          (screenShareInfoRef.current &&
+            (incomingTrack.id === screenShareInfoRef.current.trackId ||
+              incomingStream.id === screenShareInfoRef.current.streamId)) ||
+          incomingTrack.label?.toLowerCase().includes("screen") ||
+          incomingTrack.label?.toLowerCase().includes("display") ||
+          incomingTrack.label?.toLowerCase().includes("window");
+
+        if (isScreen) {
+          setRemoteScreenStream(incomingStream);
+          return;
+        }
+
         setRemotePeers((prev) => {
           const exists = prev.find((p) => p.socketId === remoteSocketId);
           if (exists) {
             return prev.map((p) =>
-              p.socketId === remoteSocketId ? { ...p, stream: remoteStream } : p
+              p.socketId === remoteSocketId ? { ...p, stream: incomingStream } : p
             );
           } else {
             return [
@@ -275,9 +351,9 @@ export default function WatchPartyRoomPage() {
                 userId: remoteUser?._id,
                 name: remoteUser?.name || "Participant",
                 image: remoteUser?.image,
-                stream: remoteStream,
+                stream: incomingStream,
                 audioEnabled: true,
-                videoEnabled: true,
+                videoEnabled: incomingStream.getVideoTracks().length > 0,
               },
             ];
           }
@@ -291,21 +367,30 @@ export default function WatchPartyRoomPage() {
           pc.connectionState === "closed"
         ) {
           setRemotePeers((prev) => prev.filter((p) => p.socketId !== remoteSocketId));
+          screenSendersRef.current.delete(remoteSocketId);
           peerConnectionsRef.current.delete(remoteSocketId);
         }
       };
 
       return pc;
     },
-    []
+    [isScreenSharing]
   );
 
   // 4. Initialize Socket.IO connection & signaling
   useEffect(() => {
     if (!partyId || !user?._id) return;
 
-    const backendUrl =
+    let backendUrl =
       process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:5000";
+
+    // Dynamic LAN host resolution for multi-device access (e.g. testing across Laptop & PC)
+    if (typeof window !== "undefined") {
+      const host = window.location.hostname;
+      if (host && host !== "localhost" && host !== "127.0.0.1") {
+        backendUrl = `http://${host}:5000`;
+      }
+    }
 
     const token =
       (typeof window !== "undefined" && localStorage.getItem("yourtube_token")) ||
@@ -326,6 +411,25 @@ export default function WatchPartyRoomPage() {
     // Initial state sent from server when joining
     socket.on("party:init-state", async (data) => {
       if (data?.party) setParty(data.party);
+
+      if (Array.isArray(data.raisedHands)) {
+        setRaisedHands(new Set(data.raisedHands));
+      }
+
+      if (Array.isArray(data.activePeers)) {
+        setRemotePeers(
+          data.activePeers.map((p: any) => ({
+            socketId: p.socketId,
+            userId: p.userId,
+            name: p.name,
+            image: p.image,
+            stream: undefined,
+            audioEnabled: p.audioEnabled ?? true,
+            videoEnabled: p.videoEnabled ?? true,
+            handRaised: !!p.handRaised,
+          }))
+        );
+      }
 
       // Catch up video immediately
       if (videoRef.current && typeof data.liveCurrentTime === "number") {
@@ -378,7 +482,16 @@ export default function WatchPartyRoomPage() {
         const exists = prev.participants.some(
           (p: any) => p.user?.toString() === data.userId?.toString()
         );
-        if (exists) return prev;
+        if (exists) {
+          return {
+            ...prev,
+            participants: prev.participants.map((p: any) =>
+              p.user?.toString() === data.userId?.toString()
+                ? { ...p, isOnline: true, socketId: data.socketId }
+                : p
+            ),
+          };
+        }
         return {
           ...prev,
           participants: [
@@ -390,14 +503,47 @@ export default function WatchPartyRoomPage() {
               role: data.role || "participant",
               isOnline: true,
               socketId: data.socketId,
+              audioEnabled: true,
+              videoEnabled: true,
+              handRaised: false,
             },
           ],
         };
       });
+
+      // Also ensure added to remotePeers immediately
+      setRemotePeers((prev) => {
+        const exists = prev.find(
+          (p) =>
+            p.userId?.toString() === data.userId?.toString() ||
+            p.socketId === data.socketId
+        );
+        if (exists) {
+          return prev.map((p) =>
+            p.userId?.toString() === data.userId?.toString() ||
+            p.socketId === data.socketId
+              ? { ...p, socketId: data.socketId, name: data.name || p.name }
+              : p
+          );
+        }
+        return [
+          ...prev,
+          {
+            socketId: data.socketId,
+            userId: data.userId,
+            name: data.name,
+            image: data.image,
+            stream: undefined,
+            audioEnabled: true,
+            videoEnabled: true,
+            handRaised: false,
+          },
+        ];
+      });
     });
 
     // Participant left the room
-    socket.on("party:participant-left", ({ socketId, name, reason }) => {
+    socket.on("party:participant-left", ({ socketId, userId: leftUserId, name, reason }) => {
       if (reason === "kicked") {
         toast.info(`${name || "A participant"} was removed by the host.`);
       } else {
@@ -411,14 +557,110 @@ export default function WatchPartyRoomPage() {
           pc.close();
           peerConnectionsRef.current.delete(socketId);
         }
-        setRemotePeers((prev) => prev.filter((p) => p.socketId !== socketId));
+      }
+
+      setRemotePeers((prev) =>
+        prev.filter(
+          (p) =>
+            (socketId ? p.socketId !== socketId : true) &&
+            (leftUserId ? p.userId?.toString() !== leftUserId.toString() : true)
+        )
+      );
+
+      if (leftUserId) {
+        setRaisedHands((prev) => {
+          const next = new Set(prev);
+          next.delete(leftUserId.toString());
+          return next;
+        });
+      }
+
+      setParty((prev: any) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          participants: prev.participants.map((p: any) =>
+            (socketId && p.socketId === socketId) ||
+            (leftUserId && p.user?.toString() === leftUserId.toString())
+              ? { ...p, isOnline: false, handRaised: false }
+              : p
+          ),
+        };
+      });
+    });
+
+    // Real-Time Raise Hand Events
+    socket.on("party:hand-raised", ({ userId: raisedUid, name: raisedName }) => {
+      if (raisedUid) {
+        setRaisedHands((prev) => new Set(prev).add(raisedUid.toString()));
+        setParty((prev: any) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            participants: prev.participants.map((p: any) =>
+              p.user?.toString() === raisedUid.toString()
+                ? { ...p, handRaised: true }
+                : p
+            ),
+          };
+        });
+        setRemotePeers((prev) =>
+          prev.map((p) =>
+            p.userId?.toString() === raisedUid.toString()
+              ? { ...p, handRaised: true }
+              : p
+          )
+        );
+        toast.info(`✋ ${raisedName || "A participant"} raised their hand!`);
+      }
+    });
+
+    socket.on("party:hand-lowered", ({ userId: loweredUid }) => {
+      if (loweredUid) {
+        setRaisedHands((prev) => {
+          const next = new Set(prev);
+          next.delete(loweredUid.toString());
+          return next;
+        });
+        setParty((prev: any) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            participants: prev.participants.map((p: any) =>
+              p.user?.toString() === loweredUid.toString()
+                ? { ...p, handRaised: false }
+                : p
+            ),
+          };
+        });
+        setRemotePeers((prev) =>
+          prev.map((p) =>
+            p.userId?.toString() === loweredUid.toString()
+              ? { ...p, handRaised: false }
+              : p
+          )
+        );
       }
     });
 
     // WebRTC: Receive Offer
-    socket.on("webrtc:offer", async ({ senderSocketId, senderUser, offer }) => {
+    socket.on("webrtc:offer", async ({ senderSocketId, senderUser, offer, isScreenShare, screenTrackId, screenStreamId }) => {
       try {
-        const pc = createPeerConnection(senderSocketId, senderUser);
+        if (isScreenShare) {
+          screenShareInfoRef.current = {
+            socketId: senderSocketId,
+            userId: senderUser?._id,
+            userName: senderUser?.name,
+            trackId: screenTrackId,
+            streamId: screenStreamId,
+          };
+          if (senderUser?.name) setScreenSharerName(senderUser.name);
+        }
+
+        let pc = peerConnectionsRef.current.get(senderSocketId);
+        if (!pc) {
+          pc = createPeerConnection(senderSocketId, senderUser);
+        }
         await pc.setRemoteDescription(new RTCSessionDescription(offer));
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
@@ -508,15 +750,22 @@ export default function WatchPartyRoomPage() {
     });
 
     // Screen Sharing Events
-    socket.on("party:screen-share-started", ({ userName }) => {
-      toast.info(`${userName} started sharing their screen.`);
-      setScreenSharerName(userName);
+    socket.on("party:screen-share-started", ({ socketId, userName, streamId, trackId }) => {
+      toast.info(`${userName || "A participant"} started sharing their screen.`);
+      setScreenSharerName(userName || "A participant");
+      screenShareInfoRef.current = {
+        socketId,
+        userName,
+        streamId,
+        trackId,
+      };
     });
 
     socket.on("party:screen-share-stopped", () => {
       toast.info("Screen sharing ended.");
       setRemoteScreenStream(null);
       setScreenSharerName(null);
+      screenShareInfoRef.current = null;
     });
 
     // Recording Events
@@ -627,14 +876,42 @@ export default function WatchPartyRoomPage() {
 
   // Toggle Screen Sharing
   const toggleScreenShare = async () => {
+    const currentPartyId = party?.partyId || partyId;
     if (isScreenSharing) {
       // Stop screen share
       if (screenStreamRef.current) {
         screenStreamRef.current.getTracks().forEach((t) => t.stop());
         screenStreamRef.current = null;
       }
+
+      // Remove screen tracks from all peers
+      peerConnectionsRef.current.forEach((pc, remoteSocketId) => {
+        const sender = screenSendersRef.current.get(remoteSocketId);
+        if (sender) {
+          try {
+            pc.removeTrack(sender);
+          } catch {}
+          screenSendersRef.current.delete(remoteSocketId);
+        }
+      });
+
+      // Renegotiate with all peers to signal track removal
+      peerConnectionsRef.current.forEach(async (pc, remoteSocketId) => {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          socketRef.current?.emit("webrtc:offer", {
+            targetSocketId: remoteSocketId,
+            offer,
+            isScreenShare: false,
+          });
+        } catch (err) {
+          console.error("[WebRTC] Renegotiation error on stop:", err);
+        }
+      });
+
       setIsScreenSharing(false);
-      socketRef.current?.emit("party:screen-share-stop", { partyId });
+      socketRef.current?.emit("party:screen-share-stop", { partyId: currentPartyId });
     } else {
       try {
         const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -643,17 +920,70 @@ export default function WatchPartyRoomPage() {
         });
 
         screenStreamRef.current = stream;
-        if (screenVideoRef.current) {
-          screenVideoRef.current.srcObject = stream;
-        }
+        const screenTrack = stream.getVideoTracks()[0];
+
+        // Add track to all connected peers
+        peerConnectionsRef.current.forEach((pc, remoteSocketId) => {
+          try {
+            const sender = pc.addTrack(screenTrack, stream);
+            screenSendersRef.current.set(remoteSocketId, sender);
+          } catch (err) {
+            console.error("[WebRTC] Error adding screen track to peer:", err);
+          }
+        });
+
+        // Renegotiate with all peers
+        peerConnectionsRef.current.forEach(async (pc, remoteSocketId) => {
+          try {
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            socketRef.current?.emit("webrtc:offer", {
+              targetSocketId: remoteSocketId,
+              offer,
+              isScreenShare: true,
+              screenTrackId: screenTrack.id,
+              screenStreamId: stream.id,
+            });
+          } catch (err) {
+            console.error("[WebRTC] Error creating renegotiation offer:", err);
+          }
+        });
+
         setIsScreenSharing(true);
-        socketRef.current?.emit("party:screen-share-start", { partyId });
+        socketRef.current?.emit("party:screen-share-start", {
+          partyId: currentPartyId,
+          streamId: stream.id,
+          trackId: screenTrack.id,
+        });
 
         // Handle native browser "Stop Sharing" button
-        stream.getVideoTracks()[0].onended = () => {
+        screenTrack.onended = () => {
+          if (screenStreamRef.current) {
+            screenStreamRef.current.getTracks().forEach((t) => t.stop());
+            screenStreamRef.current = null;
+          }
+          peerConnectionsRef.current.forEach((pc, remoteSocketId) => {
+            const sender = screenSendersRef.current.get(remoteSocketId);
+            if (sender) {
+              try {
+                pc.removeTrack(sender);
+              } catch {}
+              screenSendersRef.current.delete(remoteSocketId);
+            }
+          });
+          peerConnectionsRef.current.forEach(async (pc, remoteSocketId) => {
+            try {
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              socketRef.current?.emit("webrtc:offer", {
+                targetSocketId: remoteSocketId,
+                offer,
+                isScreenShare: false,
+              });
+            } catch {}
+          });
           setIsScreenSharing(false);
-          screenStreamRef.current = null;
-          socketRef.current?.emit("party:screen-share-stop", { partyId });
+          socketRef.current?.emit("party:screen-share-stop", { partyId: currentPartyId });
         };
       } catch (err) {
         console.warn("[WatchParty] Screen share canceled or failed:", err);
@@ -661,33 +991,119 @@ export default function WatchPartyRoomPage() {
     }
   };
 
+  // Toggle Raise Hand
+  const toggleRaiseHand = () => {
+    if (!partyId || !socketRef.current) return;
+    const currentPartyId = party?.partyId || partyId;
+    if (isHandRaised) {
+      socketRef.current.emit("party:lower-hand", { partyId: currentPartyId });
+      setIsHandRaised(false);
+      setRaisedHands((prev) => {
+        const next = new Set(prev);
+        if (user?._id) next.delete(user._id.toString());
+        return next;
+      });
+      toast.info("Hand lowered.");
+    } else {
+      socketRef.current.emit("party:raise-hand", { partyId: currentPartyId });
+      setIsHandRaised(true);
+      setRaisedHands((prev) => {
+        const next = new Set(prev);
+        if (user?._id) next.add(user._id.toString());
+        return next;
+      });
+      toast.success("Hand raised! Other participants can see your indicator.");
+    }
+  };
+
   // Client-Side Session Recording (Host Only)
-  const toggleRecording = () => {
+  const toggleRecording = async () => {
     if (!isHost) return;
+    const currentPartyId = party?.partyId || partyId;
 
     if (isRecording) {
       // Stop recording
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
         mediaRecorderRef.current.stop();
       }
+      if (recordingStreamRef.current) {
+        recordingStreamRef.current.getTracks().forEach((t) => t.stop());
+        recordingStreamRef.current = null;
+      }
+      if (audioContextRef.current) {
+        audioContextRef.current.close().catch(() => {});
+        audioContextRef.current = null;
+      }
       setIsRecording(false);
-      socketRef.current?.emit("party:recording-stop", { partyId });
+      socketRef.current?.emit("party:recording-stop", { partyId: currentPartyId });
       toast.success("Recording saved and download initiated!");
     } else {
-      // Start recording local composite / stream
       try {
-        const streamToRecord =
-          screenStreamRef.current || localStreamRef.current;
+        toast.info("Select 'Chrome Tab' -> 'This Tab' to capture the complete Watch Party session.");
 
-        if (!streamToRecord) {
-          toast.error("No active video or screen stream available to record.");
-          return;
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({
+          video: {
+            displaySurface: "browser",
+          },
+          audio: true,
+          // @ts-ignore - Chrome standard hints
+          preferCurrentTab: true,
+          selfBrowserSurface: "include",
+          systemAudio: "include",
+        });
+
+        recordingStreamRef.current = displayStream;
+
+        // Audio mixing: Combine Tab audio with Host microphone
+        let mixedStream = displayStream;
+        try {
+          const AudioContextClass =
+            window.AudioContext || (window as any).webkitAudioContext;
+          if (AudioContextClass) {
+            const ctx = new AudioContextClass();
+            audioContextRef.current = ctx;
+            const dest = ctx.createMediaStreamDestination();
+
+            // 1. Tab audio
+            const tabAudioTracks = displayStream.getAudioTracks();
+            if (tabAudioTracks.length > 0) {
+              const tabSrc = ctx.createMediaStreamSource(
+                new MediaStream(tabAudioTracks)
+              );
+              tabSrc.connect(dest);
+            }
+
+            // 2. Local microphone
+            if (
+              localStreamRef.current &&
+              localStreamRef.current.getAudioTracks().length > 0
+            ) {
+              const micSrc = ctx.createMediaStreamSource(
+                new MediaStream(localStreamRef.current.getAudioTracks())
+              );
+              micSrc.connect(dest);
+            }
+
+            const combinedTracks = [
+              ...displayStream.getVideoTracks(),
+              ...dest.stream.getAudioTracks(),
+            ];
+            mixedStream = new MediaStream(
+              combinedTracks.length > 0
+                ? combinedTracks
+                : displayStream.getTracks()
+            );
+          }
+        } catch (audioMixErr) {
+          console.warn("[WatchParty] Audio mixing fallback:", audioMixErr);
         }
 
         recordedChunksRef.current = [];
-        const recorder = new MediaRecorder(streamToRecord, {
+        const recorder = new MediaRecorder(mixedStream, {
           mimeType: MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
             ? "video/webm;codecs=vp9"
+            : MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+            ? "video/webm;codecs=vp8"
             : "video/webm",
         });
 
@@ -704,20 +1120,42 @@ export default function WatchPartyRoomPage() {
           const url = URL.createObjectURL(blob);
           const a = document.createElement("a");
           a.href = url;
-          a.download = `YourTube_WatchParty_${partyId}_${Date.now()}.webm`;
+          a.download = `YourTube_WatchParty_Conference_${partyId}_${Date.now()}.webm`;
           document.body.appendChild(a);
           a.click();
           document.body.removeChild(a);
           URL.revokeObjectURL(url);
+          toast.success("Recording downloaded successfully!");
+        };
+
+        // If the user clicks Chrome's floating "Stop Sharing" pill
+        displayStream.getVideoTracks()[0].onended = () => {
+          if (
+            mediaRecorderRef.current &&
+            mediaRecorderRef.current.state !== "inactive"
+          ) {
+            mediaRecorderRef.current.stop();
+          }
+          if (audioContextRef.current) {
+            audioContextRef.current.close().catch(() => {});
+            audioContextRef.current = null;
+          }
+          setIsRecording(false);
+          socketRef.current?.emit("party:recording-stop", {
+            partyId: currentPartyId,
+          });
         };
 
         recorder.start(1000); // 1-second chunks
         mediaRecorderRef.current = recorder;
         setIsRecording(true);
-        socketRef.current?.emit("party:recording-start", { partyId });
+        socketRef.current?.emit("party:recording-start", {
+          partyId: currentPartyId,
+        });
+        toast.success("Session recording started!");
       } catch (err: any) {
-        console.error("Recording error:", err);
-        toast.error("Failed to start session recording.");
+        console.warn("Recording initiation canceled or failed:", err);
+        toast.error("Recording canceled or permission denied.");
       }
     }
   };
@@ -856,6 +1294,12 @@ export default function WatchPartyRoomPage() {
 
         {/* Action Controls & Invite Sharing */}
         <div className="flex items-center gap-2">
+          {/* Participants Count Pill */}
+          <div className="flex items-center gap-1.5 px-3 py-1 bg-muted rounded-full border border-border text-xs font-semibold">
+            <Users className="w-3.5 h-3.5 text-red-600" />
+            <span>Participants ({activeParticipants.length})</span>
+          </div>
+
           {/* Invite Code Pill */}
           <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 bg-muted rounded-full border border-border text-xs font-mono font-semibold">
             <span className="text-muted-foreground text-[10px]">CODE:</span>
@@ -921,12 +1365,43 @@ export default function WatchPartyRoomPage() {
         </div>
       )}
 
-      {/* Main Party Room Grid */}
-      <div className="flex-1 max-w-[1700px] w-full mx-auto p-3 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 pb-24">
-        {/* Left Column (Shared Synchronized Video & Participant Video Call Tiles) */}
-        <div className="lg:col-span-8 xl:col-span-9 flex flex-col gap-4">
+      {/* Main Party Room: Side-by-side flex layout with fixed viewport height for laptops */}
+      <div className="flex-1 max-w-[1800px] w-full mx-auto p-2 sm:p-3 flex flex-row gap-3 h-[calc(100vh-3rem-3.5rem)] overflow-hidden">
+        {/* Left Section: Video / Presentation & Participant Video Call Tiles */}
+        <div className="flex-1 min-w-0 flex flex-col gap-2.5 h-full overflow-y-auto pr-1">
+          {/* Screen Sharing Presentation Area (Visible to both presenter and viewer) */}
+          {(isScreenSharing || remoteScreenStream) && (
+            <div className="relative aspect-video max-h-[46vh] w-full max-w-4xl mx-auto bg-neutral-950 rounded-xl overflow-hidden border-2 border-red-500 shadow-2xl flex items-center justify-center flex-shrink-0">
+              <video
+                ref={(el) => {
+                  if (el) {
+                    const stream = isScreenSharing
+                      ? screenStreamRef.current
+                      : remoteScreenStream;
+                    if (stream && el.srcObject !== stream) {
+                      el.srcObject = stream;
+                      el.play().catch(() => {});
+                    }
+                  }
+                }}
+                autoPlay
+                playsInline
+                muted={isScreenSharing}
+                className="w-full h-full object-contain"
+              />
+              <div className="absolute top-2.5 left-2.5 bg-red-600/90 backdrop-blur-md text-white text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 shadow-lg z-20">
+                <Monitor className="w-3.5 h-3.5 animate-pulse" />
+                <span>
+                  {isScreenSharing
+                    ? "You are sharing your screen"
+                    : `${screenSharerName || "Participant"} is sharing screen`}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Synchronized HTML5 Video Player Container */}
-          <div className="relative aspect-video bg-black rounded-2xl overflow-hidden shadow-2xl border border-border group select-none">
+          <div className="relative aspect-video max-h-[44vh] w-full max-w-4xl mx-auto bg-black rounded-xl overflow-hidden shadow-xl border border-border group select-none flex-shrink-0">
             <video
               ref={videoRef}
               src={videoSrc}
@@ -940,21 +1415,22 @@ export default function WatchPartyRoomPage() {
             />
 
             {/* Sync Badge */}
-            <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-md text-white text-xs font-semibold border border-white/10 pointer-events-none">
+            <div className="absolute top-2.5 left-2.5 z-20 flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-black/70 backdrop-blur-md text-white text-[11px] font-semibold border border-white/10 pointer-events-none">
               <div className="w-2 h-2 rounded-full bg-red-500 animate-ping" />
-              <span className="text-[11px] font-bold tracking-wide">
-                SYNCED PLAYBACK
-              </span>
+              <span className="font-bold tracking-wide">SYNCED PLAYBACK</span>
             </div>
 
             {/* Custom Control Overlay */}
-            <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent pt-8 pb-3 px-4 z-20 transition-opacity duration-200">
+            <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/95 via-black/70 to-transparent pt-6 pb-2.5 px-3.5 z-20 transition-opacity duration-200">
               {/* Timeline scrubber */}
               <div
-                className="relative w-full h-2 flex items-center cursor-pointer group/timeline py-2"
+                className="relative w-full h-2 flex items-center cursor-pointer group/timeline py-1.5"
                 onClick={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
-                  const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  const pct = Math.max(
+                    0,
+                    Math.min(1, (e.clientX - rect.left) / rect.width)
+                  );
                   if (duration) handleLocalSeek(pct * duration);
                 }}
               >
@@ -969,27 +1445,27 @@ export default function WatchPartyRoomPage() {
               </div>
 
               {/* Control Buttons */}
-              <div className="flex items-center justify-between text-white text-xs mt-1">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between text-white text-xs mt-0.5">
+                <div className="flex items-center gap-1.5">
                   <button
                     onClick={togglePlay}
                     aria-label={isPlaying ? "Pause" : "Play"}
-                    className="p-1.5 rounded-full hover:bg-white/20 transition-colors"
+                    className="p-1 rounded-full hover:bg-white/20 transition-colors"
                   >
                     {isPlaying ? (
-                      <Pause className="w-5 h-5 fill-white" />
+                      <Pause className="w-4 h-4 fill-white" />
                     ) : (
-                      <Play className="w-5 h-5 fill-white ml-0.5" />
+                      <Play className="w-4 h-4 fill-white ml-0.5" />
                     )}
                   </button>
 
                   <button
                     onClick={() => handleLocalSeek(Math.max(0, currentTime - 10))}
                     aria-label="Rewind 10s"
-                    className="p-1.5 rounded-full hover:bg-white/20 transition-colors relative"
+                    className="p-1 rounded-full hover:bg-white/20 transition-colors relative"
                   >
-                    <RotateCcw className="w-4 h-4" />
-                    <span className="text-[8px] absolute inset-0 flex items-center justify-center font-bold">
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span className="text-[7px] absolute inset-0 flex items-center justify-center font-bold">
                       10
                     </span>
                   </button>
@@ -999,10 +1475,10 @@ export default function WatchPartyRoomPage() {
                       handleLocalSeek(Math.min(duration || 0, currentTime + 10))
                     }
                     aria-label="Forward 10s"
-                    className="p-1.5 rounded-full hover:bg-white/20 transition-colors relative"
+                    className="p-1 rounded-full hover:bg-white/20 transition-colors relative"
                   >
-                    <RotateCw className="w-4 h-4" />
-                    <span className="text-[8px] absolute inset-0 flex items-center justify-center font-bold">
+                    <RotateCw className="w-3.5 h-3.5" />
+                    <span className="text-[7px] absolute inset-0 flex items-center justify-center font-bold">
                       10
                     </span>
                   </button>
@@ -1016,184 +1492,246 @@ export default function WatchPartyRoomPage() {
                       }
                     }}
                     aria-label={isMuted ? "Unmute" : "Mute"}
-                    className="p-1.5 rounded-full hover:bg-white/20 transition-colors"
+                    className="p-1 rounded-full hover:bg-white/20 transition-colors"
                   >
                     {isMuted ? (
-                      <VolumeX className="w-4 h-4 text-red-500" />
+                      <VolumeX className="w-3.5 h-3.5 text-red-500" />
                     ) : (
-                      <Volume2 className="w-4 h-4" />
+                      <Volume2 className="w-3.5 h-3.5" />
                     )}
                   </button>
 
                   {/* Time display */}
-                  <span className="font-mono text-[11px] text-gray-300 ml-1">
+                  <span className="font-mono text-[10px] text-gray-300 ml-1">
                     {formatVideoTime(currentTime)} / {formatVideoTime(duration)}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] text-gray-400 hidden sm:inline">
-                    {isHost ? "Host controls synchronized for all" : "Synced with Host"}
+                    {isHost ? "Host controls synced" : "Synced with Host"}
                   </span>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Screen Sharing Stream (Displayed prominently when active) */}
-          {isScreenSharing && (
-            <div className="relative aspect-video bg-black rounded-2xl overflow-hidden border-2 border-red-500 shadow-xl">
-              <video
-                ref={screenVideoRef}
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain"
-              />
-              <div className="absolute top-3 left-3 bg-red-600 text-white text-xs font-bold px-3 py-1 rounded-full flex items-center gap-1.5 shadow">
-                <Monitor className="w-3.5 h-3.5" />
-                <span>You are sharing your screen</span>
-              </div>
-            </div>
-          )}
-
-          {/* WebRTC Video Call Grid (Mesh Architecture) */}
-          <div className="bg-card border border-border rounded-2xl p-3 shadow-md">
-            <div className="flex items-center justify-between mb-2 px-1">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5" />
-                Live Video Call ({remotePeers.length + 1} participant
-                {remotePeers.length + 1 === 1 ? "" : "s"})
+          {/* Video Call Conference Grid (Displays ALL Active Participants) */}
+          <div className="bg-card border border-border rounded-xl p-2.5 shadow-sm flex flex-col flex-1 min-h-[140px]">
+            <div className="flex items-center justify-between mb-2 px-1 flex-shrink-0">
+              <h2 className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-red-600" />
+                <span>Participants ({activeParticipants.length})</span>
               </h2>
+              <span className="text-[10px] text-muted-foreground font-mono">
+                {activeParticipants.length} active in room
+              </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-              {/* Local User Camera Tile */}
-              <div className="relative aspect-video bg-neutral-900 rounded-xl overflow-hidden border border-border flex items-center justify-center shadow-inner group">
-                <video
-                  ref={localVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className={`w-full h-full object-cover transform -scale-x-100 ${
-                    !videoEnabled ? "hidden" : ""
-                  }`}
-                />
+            <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 flex-1 min-h-0 overflow-y-auto">
+              {activeParticipants.map((p) => {
+                const isMe = p.user?.toString() === user?._id?.toString();
+                const participantIsHost =
+                  p.role === "host" ||
+                  p.user?.toString() === party.host?._id?.toString() ||
+                  (isMe && isHost);
+                const participantHandRaised =
+                  isMe
+                    ? isHandRaised
+                    : (raisedHands.has(p.user?.toString()) || !!p.handRaised);
 
-                {!videoEnabled && (
-                  <div className="flex flex-col items-center justify-center space-y-1">
-                    <Avatar className="w-12 h-12 border-2 border-border">
-                      <AvatarImage src={user?.image} />
-                      <AvatarFallback>
-                        {user?.name?.[0]?.toUpperCase() || "U"}
-                      </AvatarFallback>
-                    </Avatar>
-                    <span className="text-[11px] font-medium text-gray-300">
-                      Camera Off
-                    </span>
-                  </div>
-                )}
+                if (isMe) {
+                  return (
+                    <div
+                      key={`local-${p.user}`}
+                      className={`relative aspect-video bg-neutral-900 rounded-lg overflow-hidden border ${
+                        participantHandRaised
+                          ? "border-amber-500 ring-2 ring-amber-500/50 shadow-md shadow-amber-500/20"
+                          : "border-border"
+                      } flex items-center justify-center shadow-inner group transition-all`}
+                    >
+                      <video
+                        ref={localVideoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className={`w-full h-full object-cover transform -scale-x-100 ${
+                          !videoEnabled ? "hidden" : ""
+                        }`}
+                      />
 
-                {/* Local user badge */}
-                <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between text-white text-[11px] font-medium bg-black/60 backdrop-blur-md px-2 py-0.5 rounded-md pointer-events-none">
-                  <span className="truncate">You {isHost ? "(Host)" : ""}</span>
-                  <div className="flex items-center gap-1">
-                    {!audioEnabled && (
-                      <MicOff className="w-3 h-3 text-red-500" />
-                    )}
-                    {!videoEnabled && (
-                      <VideoOff className="w-3 h-3 text-red-500" />
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Remote Participants' Camera Tiles */}
-              {remotePeers.map((peer) => (
-                <div
-                  key={peer.socketId}
-                  className="relative aspect-video bg-neutral-900 rounded-xl overflow-hidden border border-border flex items-center justify-center shadow-inner group"
-                >
-                  {peer.stream && peer.videoEnabled !== false ? (
-                    <video
-                      autoPlay
-                      playsInline
-                      ref={(el) => {
-                        if (el && peer.stream && el.srcObject !== peer.stream) {
-                          el.srcObject = peer.stream;
-                        }
-                      }}
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex flex-col items-center justify-center space-y-1">
-                      <Avatar className="w-12 h-12 border-2 border-border">
-                        <AvatarImage src={peer.image} />
-                        <AvatarFallback>
-                          {peer.name?.[0]?.toUpperCase() || "P"}
-                        </AvatarFallback>
-                      </Avatar>
-                      <span className="text-[11px] font-medium text-gray-400">
-                        {peer.name}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Remote user badge */}
-                  <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between text-white text-[11px] font-medium bg-black/60 backdrop-blur-md px-2 py-0.5 rounded-md pointer-events-none">
-                    <span className="truncate">{peer.name}</span>
-                    <div className="flex items-center gap-1">
-                      {peer.audioEnabled === false && (
-                        <MicOff className="w-3 h-3 text-red-500" />
+                      {!videoEnabled && (
+                        <div className="flex flex-col items-center justify-center space-y-1">
+                          <Avatar className="w-10 h-10 border border-border shadow">
+                            <AvatarImage src={user?.image} />
+                            <AvatarFallback>
+                              {user?.name?.[0]?.toUpperCase() || "U"}
+                            </AvatarFallback>
+                          </Avatar>
+                          <span className="text-[10px] font-medium text-gray-300">
+                            Camera Off
+                          </span>
+                        </div>
                       )}
-                      {peer.videoEnabled === false && (
-                        <VideoOff className="w-3 h-3 text-red-500" />
+
+                      {/* Hand Raised Banner */}
+                      {participantHandRaised && (
+                        <div className="absolute top-1.5 right-1.5 bg-amber-500 text-black text-[9px] font-black px-1.5 py-0.2 rounded-full flex items-center gap-1 shadow-md animate-pulse z-10">
+                          <span>✋</span>
+                          <span>Hand Raised</span>
+                        </div>
                       )}
+
+                      {/* Local user badge */}
+                      <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between text-white text-[10px] font-medium bg-black/75 backdrop-blur-md px-2 py-0.5 rounded pointer-events-none z-10">
+                        <div className="flex items-center gap-1 truncate">
+                          <span className="truncate">{user?.name || "You"} (You)</span>
+                          {participantIsHost && (
+                            <span className="bg-amber-500/30 text-amber-400 border border-amber-500/40 text-[8px] font-bold px-1 rounded">
+                              Host
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 flex-shrink-0">
+                          {!audioEnabled ? (
+                            <MicOff className="w-3 h-3 text-red-500" />
+                          ) : (
+                            <Mic className="w-3 h-3 text-emerald-400" />
+                          )}
+                          {!videoEnabled ? (
+                            <VideoOff className="w-3 h-3 text-red-500" />
+                          ) : (
+                            <VideoIcon className="w-3 h-3 text-emerald-400" />
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                // Remote Participant
+                const peer = remotePeers.find(
+                  (rp) =>
+                    rp.userId?.toString() === p.user?.toString() ||
+                    (p.socketId && rp.socketId === p.socketId)
+                );
+                const hasStream = peer?.stream && peer?.videoEnabled !== false;
+                const isMicMuted = peer?.audioEnabled === false;
+                const isCamOff = !hasStream;
+
+                return (
+                  <div
+                    key={`remote-${p.user}`}
+                    className={`relative aspect-video bg-neutral-900 rounded-lg overflow-hidden border ${
+                      participantHandRaised
+                        ? "border-amber-500 ring-2 ring-amber-500/50 shadow-md shadow-amber-500/20"
+                        : "border-border"
+                    } flex items-center justify-center shadow-inner group transition-all`}
+                  >
+                    {hasStream ? (
+                      <video
+                        autoPlay
+                        playsInline
+                        ref={(el) => {
+                          if (el && peer?.stream && el.srcObject !== peer.stream) {
+                            el.srcObject = peer.stream;
+                          }
+                        }}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex flex-col items-center justify-center space-y-1">
+                        <Avatar className="w-10 h-10 border border-border shadow">
+                          <AvatarImage src={p.image || peer?.image} />
+                          <AvatarFallback>
+                            {(p.name || peer?.name || "P")[0]?.toUpperCase()}
+                          </AvatarFallback>
+                        </Avatar>
+                        <span className="text-[10px] font-medium text-gray-300">
+                          {p.name || peer?.name || "Participant"}
+                        </span>
+                        <span className="text-[8px] text-muted-foreground">
+                          Camera Off
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Hand Raised Banner */}
+                    {participantHandRaised && (
+                      <div className="absolute top-1.5 right-1.5 bg-amber-500 text-black text-[9px] font-black px-1.5 py-0.2 rounded-full flex items-center gap-1 shadow-md animate-pulse z-10">
+                        <span>✋</span>
+                        <span>Hand Raised</span>
+                      </div>
+                    )}
+
+                    {/* Remote user badge */}
+                    <div className="absolute bottom-1.5 left-1.5 right-1.5 flex items-center justify-between text-white text-[10px] font-medium bg-black/75 backdrop-blur-md px-2 py-0.5 rounded pointer-events-none z-10">
+                      <div className="flex items-center gap-1 truncate">
+                        <span className="truncate">{p.name || peer?.name || "Participant"}</span>
+                        {participantIsHost && (
+                          <span className="bg-amber-500/30 text-amber-400 border border-amber-500/40 text-[8px] font-bold px-1 rounded">
+                            Host
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 flex-shrink-0">
+                        {isMicMuted ? (
+                          <MicOff className="w-3 h-3 text-red-500" />
+                        ) : (
+                          <Mic className="w-3 h-3 text-emerald-400" />
+                        )}
+                        {isCamOff ? (
+                          <VideoOff className="w-3 h-3 text-red-500" />
+                        ) : (
+                          <VideoIcon className="w-3 h-3 text-emerald-400" />
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         </div>
 
-        {/* Right Column (Tabs: Live Chat and Participants Management) */}
-        <div className="lg:col-span-4 xl:col-span-3 bg-card border border-border rounded-2xl flex flex-col h-[700px] shadow-lg overflow-hidden">
+        {/* Right Section: Compact Chat Sidebar (280px-320px, Permanently visible, Never scrolled by page) */}
+        <div className="w-72 sm:w-80 md:w-80 lg:w-80 xl:w-84 flex-shrink-0 h-full flex flex-col bg-card border border-border rounded-xl shadow-md overflow-hidden">
           {/* Tab Selector Header */}
-          <div className="flex border-b border-border bg-muted/30">
+          <div className="flex border-b border-border bg-muted/30 flex-shrink-0 h-9">
             <button
               onClick={() => setActiveTab("chat")}
-              className={`flex-1 py-3 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
+              className={`flex-1 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
                 activeTab === "chat"
                   ? "border-red-600 text-red-600 bg-background"
                   : "border-transparent text-muted-foreground hover:text-foreground"
               }`}
             >
-              <MessageSquare className="w-4 h-4" />
-              Chat ({messages.length})
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Chat ({messages.length})</span>
             </button>
             <button
               onClick={() => setActiveTab("participants")}
-              className={`flex-1 py-3 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
+              className={`flex-1 text-[11px] font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-colors border-b-2 ${
                 activeTab === "participants"
                   ? "border-red-600 text-red-600 bg-background"
                   : "border-transparent text-muted-foreground hover:text-foreground"
               }`}
             >
-              <Users className="w-4 h-4" />
-              People ({remotePeers.length + 1})
+              <Users className="w-3.5 h-3.5" />
+              <span>People ({activeParticipants.length})</span>
             </button>
           </div>
 
-          {/* Chat Tab Panel */}
+          {/* Chat Tab Panel: Independently scrollable messages, input permanently anchored */}
           {activeTab === "chat" && (
-            <div className="flex-1 flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
               {/* Message List */}
-              <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2">
                 {messages.length === 0 ? (
                   <div className="text-center py-12 text-muted-foreground text-xs space-y-1">
-                    <MessageSquare className="w-8 h-8 mx-auto stroke-1 opacity-50" />
+                    <MessageSquare className="w-7 h-7 mx-auto stroke-1 opacity-50" />
                     <p>No messages yet.</p>
-                    <p className="text-[11px]">Say hello to the party!</p>
+                    <p className="text-[10px]">Say hello to the party!</p>
                   </div>
                 ) : (
                   messages.map((m, idx) => {
@@ -1202,9 +1740,9 @@ export default function WatchPartyRoomPage() {
                       return (
                         <div
                           key={m._id || idx}
-                          className="text-center my-2"
+                          className="text-center my-1"
                         >
-                          <span className="text-[10px] font-semibold text-muted-foreground bg-muted/60 px-2.5 py-1 rounded-full border border-border/50">
+                          <span className="text-[9px] font-semibold text-muted-foreground bg-muted/60 px-2 py-0.5 rounded-full border border-border/50">
                             {m.message}
                           </span>
                         </div>
@@ -1214,29 +1752,29 @@ export default function WatchPartyRoomPage() {
                     return (
                       <div
                         key={m._id || idx}
-                        className={`flex gap-2 ${
+                        className={`flex gap-1.5 ${
                           isMe ? "flex-row-reverse" : "flex-row"
                         }`}
                       >
-                        <Avatar className="w-7 h-7 flex-shrink-0 mt-0.5">
+                        <Avatar className="w-6 h-6 flex-shrink-0 mt-0.5">
                           <AvatarImage src={m.senderImage} />
                           <AvatarFallback>
                             {m.senderName?.[0]?.toUpperCase() || "U"}
                           </AvatarFallback>
                         </Avatar>
                         <div
-                          className={`max-w-[78%] rounded-2xl p-2.5 text-xs shadow-sm ${
+                          className={`max-w-[82%] rounded-xl p-2 text-xs shadow-sm ${
                             isMe
                               ? "bg-red-600 text-white rounded-tr-none"
                               : "bg-muted text-foreground rounded-tl-none border border-border"
                           }`}
                         >
                           {!isMe && (
-                            <p className="font-bold text-[10px] text-muted-foreground mb-0.5">
+                            <p className="font-bold text-[9px] text-muted-foreground mb-0.5">
                               {m.senderName}
                             </p>
                           )}
-                          <p className="break-words leading-relaxed">
+                          <p className="break-words leading-relaxed text-[11px]">
                             {m.message}
                           </p>
                         </div>
@@ -1247,10 +1785,10 @@ export default function WatchPartyRoomPage() {
                 <div ref={chatBottomRef} />
               </div>
 
-              {/* Chat Input Bar */}
+              {/* Chat Input Bar - permanently pinned at bottom, zero page scrolling required */}
               <form
                 onSubmit={handleSendMessage}
-                className="p-2.5 border-t border-border bg-card/60 flex items-center gap-2"
+                className="p-2 border-t border-border bg-card flex items-center gap-1.5 flex-shrink-0"
               >
                 <input
                   type="text"
@@ -1258,15 +1796,15 @@ export default function WatchPartyRoomPage() {
                   onChange={(e) => setChatInput(e.target.value)}
                   placeholder="Send a message..."
                   maxLength={1000}
-                  className="flex-1 bg-background text-foreground text-xs px-3.5 py-2.5 rounded-full border border-input focus:outline-none focus:ring-1 focus:ring-red-500"
+                  className="flex-1 bg-background text-foreground text-xs px-3 py-1.5 rounded-full border border-input focus:outline-none focus:ring-1 focus:ring-red-500"
                 />
                 <Button
                   type="submit"
                   size="sm"
                   disabled={!chatInput.trim()}
-                  className="rounded-full w-9 h-9 p-0 bg-red-600 hover:bg-red-700 text-white flex-shrink-0"
+                  className="rounded-full w-8 h-8 p-0 bg-red-600 hover:bg-red-700 text-white flex-shrink-0 flex items-center justify-center shadow-sm"
                 >
-                  <Send className="w-4 h-4 ml-0.5" />
+                  <Send className="w-3.5 h-3.5 ml-0.5" />
                 </Button>
               </form>
             </div>
@@ -1274,106 +1812,97 @@ export default function WatchPartyRoomPage() {
 
           {/* Participants Tab Panel */}
           {activeTab === "participants" && (
-            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+            <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5">
               {/* Invite Box */}
-              <div className="bg-muted/50 border border-border rounded-xl p-3 space-y-2">
-                <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">
-                  Invite Link & Code
+              <div className="bg-muted/50 border border-border rounded-lg p-2.5 space-y-1.5">
+                <span className="text-[9px] uppercase font-bold text-muted-foreground tracking-wider">
+                  Invite Code
                 </span>
-                <div className="flex items-center justify-between text-xs font-mono font-bold bg-background px-3 py-2 rounded-lg border border-border">
+                <div className="flex items-center justify-between text-xs font-mono font-bold bg-background px-2.5 py-1.5 rounded border border-border">
                   <span>{party.inviteCode}</span>
                   <button
                     onClick={copyInviteCode}
                     className="text-red-500 hover:text-red-600 font-sans text-xs flex items-center gap-1 font-semibold"
                   >
-                    {copiedCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedCode ? "Copied" : "Copy Code"}
+                    {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                    {copiedCode ? "Copied" : "Copy"}
                   </button>
                 </div>
               </div>
 
-              {/* Participant List */}
-              <div className="space-y-2">
-                <span className="text-[10px] uppercase font-bold text-muted-foreground tracking-wider">
-                  In This Watch Party
+              {/* Active Participants List */}
+              <div className="space-y-1.5">
+                <span className="text-[9px] uppercase font-bold text-muted-foreground tracking-wider">
+                  In Party ({activeParticipants.length})
                 </span>
 
-                {/* Host Item */}
-                <div className="flex items-center justify-between p-2 rounded-xl bg-background border border-border">
-                  <div className="flex items-center gap-2.5">
-                    <Avatar className="w-8 h-8">
-                      <AvatarImage src={party.host?.image} />
-                      <AvatarFallback>
-                        {party.host?.name?.[0]?.toUpperCase() || "H"}
-                      </AvatarFallback>
-                    </Avatar>
-                    <div>
+                {activeParticipants.map((p) => {
+                  const isMe = p.user?.toString() === user?._id?.toString();
+                  const participantIsHost =
+                    p.role === "host" ||
+                    p.user?.toString() === party.host?._id?.toString() ||
+                    (isMe && isHost);
+                  const participantHandRaised =
+                    isMe
+                      ? isHandRaised
+                      : (raisedHands.has(p.user?.toString()) || !!p.handRaised);
+
+                  return (
+                    <div
+                      key={`list-${p.user}`}
+                      className="flex items-center justify-between p-1.5 rounded-lg bg-background border border-border"
+                    >
+                      <div className="flex items-center gap-2">
+                        <Avatar className="w-7 h-7">
+                          <AvatarImage src={p.image} />
+                          <AvatarFallback>
+                            {(p.name || "P")[0]?.toUpperCase()}
+                          </AvatarFallback>
+                        </Avatar>
+                        <div>
+                          <div className="flex items-center gap-1">
+                            <span className="text-xs font-semibold">
+                              {p.name} {isMe ? "(You)" : ""}
+                            </span>
+                            {participantIsHost && (
+                              <Crown className="w-3 h-3 text-amber-500" />
+                            )}
+                            {participantHandRaised && (
+                              <span className="text-xs">✋</span>
+                            )}
+                          </div>
+                          <span className="text-[9px] text-muted-foreground">
+                            {participantIsHost ? "Party Host" : "Participant"}
+                          </span>
+                        </div>
+                      </div>
+
                       <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold">
-                          {party.host?.name || "Host"}
-                        </span>
-                        <Crown className="w-3.5 h-3.5 text-amber-500" />
-                      </div>
-                      <span className="text-[10px] text-muted-foreground">
-                        Party Host
-                      </span>
-                    </div>
-                  </div>
-                  <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">
-                    Online
-                  </span>
-                </div>
-
-                {/* Other Remote Peers */}
-                {remotePeers.map((peer) => (
-                  <div
-                    key={peer.socketId}
-                    className="flex items-center justify-between p-2 rounded-xl bg-background border border-border"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Avatar className="w-8 h-8">
-                        <AvatarImage src={peer.image} />
-                        <AvatarFallback>
-                          {peer.name?.[0]?.toUpperCase() || "P"}
-                        </AvatarFallback>
-                      </Avatar>
-                      <div>
-                        <span className="text-xs font-semibold block">
-                          {peer.name}
-                        </span>
-                        <span className="text-[10px] text-muted-foreground">
-                          Participant
+                        {isHost && !isMe && (
+                          <button
+                            onClick={() => handleKickParticipant(p.user, p.socketId)}
+                            aria-label={`Remove ${p.name}`}
+                            className="p-1 text-red-500 hover:bg-red-500/10 rounded"
+                            title="Remove from party"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                        <span className="text-[9px] font-bold text-green-500 bg-green-500/10 px-1.5 py-0.2 rounded-full">
+                          Online
                         </span>
                       </div>
                     </div>
-
-                    <div className="flex items-center gap-2">
-                      {isHost && (
-                        <button
-                          onClick={() =>
-                            handleKickParticipant(peer.userId, peer.socketId)
-                          }
-                          aria-label={`Remove ${peer.name}`}
-                          className="p-1 text-red-500 hover:bg-red-500/10 rounded"
-                          title="Remove from party"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      <span className="text-[10px] font-bold text-green-500 bg-green-500/10 px-2 py-0.5 rounded-full">
-                        Connected
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
         </div>
       </div>
 
-      {/* Floating Bottom Media Bar (Mute, Camera, Screen Share, Record, Leave) */}
-      <footer className="fixed bottom-0 inset-x-0 bg-card/90 backdrop-blur-xl border-t border-border p-3 z-50 flex items-center justify-center gap-3 sm:gap-4 shadow-2xl">
+      {/* Floating Bottom Media Bar (Mute, Camera, Raise Hand, Screen Share, Record, Leave) */}
+      <footer className="fixed bottom-0 inset-x-0 bg-card/95 backdrop-blur-xl border-t border-border p-2.5 sm:p-3 z-50 flex items-center justify-center gap-2 sm:gap-3.5 shadow-2xl">
         {/* Mic Toggle */}
         <Button
           onClick={toggleAudio}
@@ -1398,6 +1927,24 @@ export default function WatchPartyRoomPage() {
           ) : (
             <VideoOff className="w-5 h-5" />
           )}
+        </Button>
+
+        {/* Raise Hand Toggle */}
+        <Button
+          onClick={toggleRaiseHand}
+          variant={isHandRaised ? "default" : "outline"}
+          size="sm"
+          className={`rounded-full px-4 h-11 gap-2 shadow-md transition-transform hover:scale-105 ${
+            isHandRaised
+              ? "bg-amber-500 hover:bg-amber-600 text-black font-bold ring-2 ring-amber-400 shadow-amber-500/30"
+              : "border-border text-foreground hover:bg-muted"
+          }`}
+          title={isHandRaised ? "Lower Hand" : "Raise Hand"}
+        >
+          <Hand className={`w-5 h-5 ${isHandRaised ? "text-black fill-black" : "text-amber-500"}`} />
+          <span className="text-xs font-bold hidden sm:inline">
+            {isHandRaised ? "Lower Hand" : "Raise Hand"}
+          </span>
         </Button>
 
         {/* Screen Share Toggle */}

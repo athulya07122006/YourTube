@@ -3,6 +3,7 @@ import Comment from "../Modals/comment.js";
 import CommentReaction from "../Modals/commentReaction.js";
 import CommentReport from "../Modals/commentReport.js";
 import ModerationLog from "../Modals/moderationLog.js";
+import Video from "../Modals/video.js";
 import ModerationService, { sanitizeCommentBody } from "../services/moderationService.js";
 import { detectLanguage, translateCommentWithCache } from "../services/translationService.js";
 
@@ -265,17 +266,40 @@ export const deletecomment = async (req, res) => {
     }
 
     const isOwner = existingComment.userid.toString() === req.user._id.toString();
-    const isMod = req.user.isModerator || req.user.role === "moderator" || req.user.role === "admin";
+    const targetVideo = await Video.findById(existingComment.videoid);
+    const isVideoOwner =
+      targetVideo && targetVideo.uploader?.toString() === req.user._id.toString();
+    const isMod =
+      req.user.isModerator ||
+      req.user.role === "moderator" ||
+      req.user.role === "admin";
 
-    if (!isOwner && !isMod) {
-      return res.status(403).json({ message: "Forbidden: You can only delete your own comments." });
+    if (!isOwner && !isVideoOwner && !isMod) {
+      return res.status(403).json({
+        message: "Forbidden: You do not have permission to delete this comment.",
+      });
     }
 
-    // Clean up reactions and reports
+    // Clean up reactions and resolve any outstanding reports
     await Promise.all([
       Comment.findByIdAndDelete(_id),
       CommentReaction.deleteMany({ commentId: _id }),
-      CommentReport.deleteMany({ commentId: _id }),
+      CommentReport.updateMany(
+        { commentId: _id },
+        {
+          $set: {
+            status: "resolved",
+            actionTaken: "deleted_comment",
+            resolvedBy: req.user._id,
+            actionTimestamp: new Date(),
+            actionNote: isVideoOwner
+              ? "Deleted by video owner"
+              : isOwner
+              ? "Deleted by comment author"
+              : "Deleted by moderator",
+          },
+        }
+      ),
     ]);
 
     return res.status(200).json({ comment: true, message: "Comment deleted successfully." });
@@ -458,9 +482,10 @@ export const reportComment = async (req, res) => {
   const validReasons = [
     "harassment_bullying",
     "hate_speech",
+    "abusive_language",
     "spam_misleading",
-    "inappropriate_content",
-    "threats_harmful",
+    "sexual_inappropriate",
+    "threats_violence",
     "other",
   ];
 
@@ -484,12 +509,23 @@ export const reportComment = async (req, res) => {
       return res.status(400).json({ message: "You have already reported this comment." });
     }
 
-    // Create report record
+    // Fetch video to associate the report with the video creator (uploader)
+    const targetVideo = await Video.findById(targetComment.videoid);
+
+    // Create report record with complete audit snapshot
     const newReport = await CommentReport.create({
       commentId,
+      commentText: targetComment.commentbody,
+      commentAuthorId: targetComment.userid,
+      commentAuthorName: targetComment.usercommented,
       reporterId,
+      reporterName: req.user.channelname || req.user.name || "User",
+      videoId: targetComment.videoid,
+      videoTitle: targetVideo?.videotitle || "Video",
+      videoOwnerId: targetVideo?.uploader,
       reason,
       details: sanitizeCommentBody(details || ""),
+      status: "pending",
     });
 
     // Atomically increment reports count on comment
@@ -505,7 +541,7 @@ export const reportComment = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Thank you for reporting. Our moderation team will review this comment.",
+      message: "Thank you for reporting. The video creator and moderation team will review this comment.",
       reportId: newReport._id,
     });
   } catch (error) {
@@ -664,5 +700,230 @@ export const getModerationLogs = async (req, res) => {
   } catch (error) {
     console.error("Get moderation logs error:", error.message);
     return res.status(500).json({ message: "Something went wrong fetching moderation logs." });
+  }
+};
+
+/**
+ * 11. Creator Moderation: Get Reported Comments for videos uploaded by current user
+ * GET /comment/creator/reported-comments
+ * Requires verified authentication.
+ * Strict Authorization: Only returns reports for videos OWNED by req.user._id.
+ */
+export const getCreatorReportedComments = async (req, res) => {
+  if (!req.user?._id) {
+    return res.status(401).json({ message: "Authentication required to view reported comments." });
+  }
+
+  const videoOwnerId = req.user._id;
+  const page = parseInt(req.query.page, 10) || 1;
+  const limit = parseInt(req.query.limit, 10) || 20;
+  const skip = (page - 1) * limit;
+
+  const filter = { videoOwnerId };
+  if (req.query.status && req.query.status !== "all") {
+    filter.status = req.query.status;
+  }
+
+  try {
+    const [reports, totalReports] = await Promise.all([
+      CommentReport.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .populate("reporterId", "name channelname image")
+        .populate("commentAuthorId", "name channelname image")
+        .populate("commentId", "commentbody moderationStatus reportsCount commentedon")
+        .populate("videoId", "videotitle filepath")
+        .lean(),
+      CommentReport.countDocuments(filter),
+    ]);
+
+    const formattedReports = reports.map((r) => {
+      const isCommentRemoved =
+        !r.commentId || r.commentId.moderationStatus === "removed";
+
+      return {
+        _id: r._id,
+        commentId: r.commentId?._id || r.commentId,
+        commentText:
+          r.commentText || r.commentId?.commentbody || "[Comment Unavailable]",
+        commentAuthor: r.commentAuthorId
+          ? {
+              _id: r.commentAuthorId._id,
+              name:
+                r.commentAuthorId.channelname ||
+                r.commentAuthorId.name ||
+                r.commentAuthorName ||
+                "Anonymous",
+              image: r.commentAuthorId.image || "https://github.com/shadcn.png",
+            }
+          : {
+              name: r.commentAuthorName || "Anonymous",
+              image: "https://github.com/shadcn.png",
+            },
+        reporter: r.reporterId
+          ? {
+              _id: r.reporterId._id,
+              name:
+                r.reporterId.channelname ||
+                r.reporterId.name ||
+                r.reporterName ||
+                "Reporter",
+              image: r.reporterId.image || "https://github.com/shadcn.png",
+            }
+          : {
+              name: r.reporterName || "Reporter",
+              image: "https://github.com/shadcn.png",
+            },
+        videoId: r.videoId?._id || r.videoId,
+        videoTitle: r.videoTitle || r.videoId?.videotitle || "Untitled Video",
+        reason: r.reason,
+        details: r.details || "",
+        status: r.status,
+        actionTaken: r.actionTaken,
+        actionNote: r.actionNote,
+        createdAt: r.createdAt,
+        actionTimestamp: r.actionTimestamp,
+        isCommentActive: !isCommentRemoved,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      reports: formattedReports,
+      totalReports,
+      page,
+      totalPages: Math.ceil(totalReports / limit) || 1,
+    });
+  } catch (error) {
+    console.error("Get creator reported comments error:", error);
+    return res.status(500).json({ message: "Failed to fetch reported comments." });
+  }
+};
+
+/**
+ * 12. Creator Moderation Action: Take action on a reported comment
+ * POST /comment/creator/reports/:reportId/action
+ * Requires verified authentication.
+ * Actions: 'delete_comment', 'dismiss_report', 'mark_reviewed'
+ * Strict Authorization: Only the video owner can take action.
+ */
+export const handleCreatorReportAction = async (req, res) => {
+  if (!req.user?._id) {
+    return res.status(401).json({ message: "Authentication required." });
+  }
+
+  const { reportId } = req.params;
+  const { action, reason } = req.body;
+
+  if (!mongoose.Types.ObjectId.isValid(reportId)) {
+    return res.status(400).json({ message: "Invalid report ID format." });
+  }
+
+  const validActions = ["delete_comment", "dismiss_report", "mark_reviewed"];
+  if (!action || !validActions.includes(action)) {
+    return res.status(400).json({
+      message: `Invalid action. Must be one of: ${validActions.join(", ")}`,
+    });
+  }
+
+  try {
+    const report = await CommentReport.findById(reportId);
+    if (!report) {
+      return res.status(404).json({ message: "Report not found." });
+    }
+
+    // Strict Authorization: Must be the owner of the video under which the comment was posted
+    if (report.videoOwnerId.toString() !== req.user._id.toString()) {
+      return res.status(403).json({
+        message: "Forbidden: You do not own the video associated with this reported comment.",
+      });
+    }
+
+    if (action === "delete_comment") {
+      // Soft-delete comment by updating moderationStatus to 'removed'
+      // This immediately removes it from public view while preserving IDs
+      await Comment.findByIdAndUpdate(report.commentId, {
+        moderationStatus: "removed",
+        reportsCount: 0,
+      });
+
+      // Update all pending reports on this comment to resolved
+      await CommentReport.updateMany(
+        { commentId: report.commentId },
+        {
+          $set: {
+            status: "resolved",
+            actionTaken: "deleted_comment",
+            resolvedBy: req.user._id,
+            actionNote: reason || "Deleted by video owner",
+            actionTimestamp: new Date(),
+          },
+        }
+      );
+
+      // Audit log entry
+      await ModerationLog.create({
+        commentId: report.commentId,
+        moderatorId: req.user._id,
+        action: "remove_comment",
+        reason: reason || "Deleted by video owner after user report",
+        previousStatus: "visible",
+        newStatus: "removed",
+      });
+
+      return res.status(200).json({
+        success: true,
+        status: "resolved",
+        actionTaken: "deleted_comment",
+        message: "Comment deleted successfully. Report marked as resolved.",
+      });
+    } else if (action === "dismiss_report") {
+      report.status = "dismissed";
+      report.actionTaken = "dismissed";
+      report.resolvedBy = req.user._id;
+      report.actionTimestamp = new Date();
+      report.actionNote = reason || "Dismissed by video owner";
+      await report.save();
+
+      // Decrement report count on comment
+      await Comment.findByIdAndUpdate(report.commentId, {
+        $inc: { reportsCount: -1 },
+      });
+
+      // Audit log entry
+      await ModerationLog.create({
+        commentId: report.commentId,
+        moderatorId: req.user._id,
+        action: "dismiss_report",
+        reason: reason || "Dismissed by video owner",
+        previousStatus: "flagged",
+        newStatus: "visible",
+      });
+
+      return res.status(200).json({
+        success: true,
+        status: "dismissed",
+        actionTaken: "dismissed",
+        message: "Report dismissed. Comment remains visible.",
+      });
+    } else if (action === "mark_reviewed") {
+      report.status = "reviewed";
+      report.actionTaken = "reviewed";
+      report.resolvedBy = req.user._id;
+      report.actionTimestamp = new Date();
+      report.actionNote = reason || "Marked as reviewed by video owner";
+      await report.save();
+
+      return res.status(200).json({
+        success: true,
+        status: "reviewed",
+        actionTaken: "reviewed",
+        message: "Report marked as reviewed.",
+      });
+    }
+  } catch (error) {
+    console.error("Creator report action error:", error);
+    return res.status(500).json({ message: "Failed to apply moderation action." });
   }
 };

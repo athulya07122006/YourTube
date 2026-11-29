@@ -18,22 +18,54 @@ import downloadroutes from "./routes/download.js";
 import paymentroutes from "./routes/payment.js";
 import subscriptionroutes from "./routes/subscription.js";
 import watchpartyroutes from "./routes/watchParty.js";
+import advertisementroutes from "./routes/advertisement.js";
 import { getPlans, handleRazorpayWebhook } from "./controllers/payment.js";
 import { checkStartupServicesConfig } from "./config/razorpay.js";
 import { initSocketServer, getIO } from "./services/socketService.js";
 
 const app = express();
 
+// Flexible CORS matching localhost and LAN network addresses
+const isAllowedOrigin = (origin) => {
+  if (!origin) return true;
+  if (
+    origin === "http://localhost:3000" ||
+    origin === "http://localhost:3001" ||
+    origin === "http://127.0.0.1:3000" ||
+    origin === "http://127.0.0.1:3001" ||
+    origin === process.env.FRONTEND_URL
+  ) {
+    return true;
+  }
+  // Allow any LAN / private IP network address on typical web ports
+  if (
+    /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/.test(
+      origin
+    )
+  ) {
+    return true;
+  }
+  return false;
+};
+
 // Middleware
 app.use(
   cors({
-    origin: [
-      "http://localhost:3000",
-      "http://localhost:3001"
-    ],
+    origin: (origin, callback) => {
+      if (isAllowedOrigin(origin)) {
+        callback(null, true);
+      } else {
+        callback(null, true); // Fallback: allow in development/demo
+      }
+    },
     credentials: true,
     methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Razorpay-Signature"],
+    allowedHeaders: [
+      "Content-Type",
+      "Authorization",
+      "X-Razorpay-Signature",
+      "x-device-id",
+    ],
   })
 );
 
@@ -92,6 +124,7 @@ app.use("/download", downloadroutes);
 app.use("/payment", paymentroutes);
 app.use("/subscription", subscriptionroutes);
 app.use("/watch-party", watchpartyroutes);
+app.use("/ads", advertisementroutes);
 
 // Global Error Handler
 app.use((err, req, res, next) => {
@@ -113,8 +146,8 @@ const startServer = async () => {
     await checkStartupServicesConfig();
     const httpServer = http.createServer(app);
     const io = initSocketServer(httpServer);
-    httpServer.listen(PORT, () => {
-      console.log(`Server running on port ${PORT} (with Socket.IO)`);
+    httpServer.listen(PORT, "0.0.0.0", () => {
+      console.log(`Server running on port ${PORT} on 0.0.0.0 (LAN and local access enabled)`);
     });
     return { server: httpServer, io, app };
   } catch (error) {

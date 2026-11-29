@@ -8,7 +8,14 @@ import { useRouter } from "next/router";
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
-import { Download, ExternalLink, Settings as SettingsIcon } from "lucide-react";
+import {
+  Download,
+  ExternalLink,
+  Settings as SettingsIcon,
+  Users,
+  MessageSquareWarning,
+  LayoutDashboard,
+} from "lucide-react";
 
 const ChannelPage = () => {
   const router = useRouter();
@@ -96,6 +103,38 @@ const ChannelPage = () => {
             <Link href="/settings">
               <Button className="rounded-full bg-red-600 hover:bg-red-700 text-white">
                 Open Account Settings
+                <ExternalLink className="w-4 h-4 ml-2" />
+              </Button>
+            </Link>
+          </div>
+        ) : isOwner && activeTab === "subscribers" ? (
+          <div className="px-4 py-8 text-center max-w-lg mx-auto space-y-4">
+            <div className="w-14 h-14 bg-red-50 text-red-600 rounded-full flex items-center justify-center mx-auto">
+              <Users className="w-7 h-7" />
+            </div>
+            <h3 className="text-xl font-bold text-gray-900 dark:text-gray-100">Channel Subscribers</h3>
+            <p className="text-sm text-gray-600 dark:text-gray-400">
+              View the complete list of accounts who subscribed to your channel, their subscribe dates, and public profile links.
+            </p>
+            <Link href="/studio?tab=subscribers">
+              <Button className="rounded-full bg-red-600 hover:bg-red-700 text-white">
+                Manage Subscribers in Studio
+                <ExternalLink className="w-4 h-4 ml-2" />
+              </Button>
+            </Link>
+          </div>
+        ) : isOwner && activeTab === "reported-comments" ? (
+          <div className="px-4 py-8 text-center max-w-lg mx-auto space-y-4">
+            <div className="w-14 h-14 bg-red-50 text-red-600 rounded-full flex items-center justify-center mx-auto">
+              <MessageSquareWarning className="w-7 h-7" />
+            </div>
+            <h3 className="text-xl font-bold text-gray-900 dark:text-gray-100">Reported Comments Moderation</h3>
+            <p className="text-sm text-gray-600 dark:text-gray-400">
+              Review comments reported under your uploaded videos, inspect reporter reasons, and delete or dismiss them.
+            </p>
+            <Link href="/studio?tab=reports">
+              <Button className="rounded-full bg-red-600 hover:bg-red-700 text-white">
+                Open Moderation Dashboard
                 <ExternalLink className="w-4 h-4 ml-2" />
               </Button>
             </Link>

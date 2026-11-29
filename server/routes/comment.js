@@ -10,10 +10,16 @@ import {
   getModerationQueue,
   reviewModerationDecision,
   getModerationLogs,
+  getCreatorReportedComments,
+  handleCreatorReportAction,
 } from "../controllers/comment.js";
 import { optionalAuth, verifyAuth, requireModerator } from "../middleware/auth.js";
 
 const routes = express.Router();
+
+// --- Creator Moderation Routes (for video owners) ---
+routes.get("/creator/reported-comments", verifyAuth, getCreatorReportedComments);
+routes.post("/creator/reports/:reportId/action", verifyAuth, handleCreatorReportAction);
 
 // --- Moderator Routes (must precede /:videoid to avoid param collision) ---
 routes.get("/moderation/queue", verifyAuth, requireModerator, getModerationQueue);
