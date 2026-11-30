@@ -13,14 +13,41 @@ export const initSocketServer = (httpServer) => {
   io = new Server(httpServer, {
     cors: {
       origin: (origin, callback) => {
-        // Allow localhost, 127.0.0.1, FRONTEND_URL, or any LAN private IP
-        callback(null, true);
+        if (!origin) return callback(null, true);
+        const configured = (
+          process.env.CORS_ALLOWED_ORIGINS ||
+          process.env.CLIENT_URL ||
+          process.env.FRONTEND_URL ||
+          ""
+        )
+          .split(",")
+          .map((o) => o.trim())
+          .filter(Boolean);
+
+        if (configured.includes(origin)) return callback(null, true);
+        if (
+          origin === "http://localhost:3000" ||
+          origin === "http://localhost:3001" ||
+          origin === "http://127.0.0.1:3000" ||
+          origin === "http://127.0.0.1:3001" ||
+          origin.endsWith(".vercel.app") ||
+          /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/.test(
+            origin
+          )
+        ) {
+          return callback(null, true);
+        }
+        if (process.env.NODE_ENV === "production") {
+          return callback(new Error(`Socket CORS blocked for origin: ${origin}`));
+        }
+        return callback(null, true);
       },
       credentials: true,
       methods: ["GET", "POST"],
     },
     pingTimeout: 30000,
     pingInterval: 15000,
+    transports: ["websocket", "polling"],
   });
 
   // Socket Authentication Middleware
@@ -199,11 +226,20 @@ export const initSocketServer = (httpServer) => {
       }
     });
 
-    // 2. Playback Synchronization: Play
+    // 2. Playback Synchronization: Play (Host Only)
     socket.on("party:play", async ({ partyId, currentTime }) => {
       try {
         if (!partyId) return;
         const time = typeof currentTime === "number" ? Math.max(0, currentTime) : 0;
+
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party) return;
+
+        const isHost = party.host.toString() === user._id.toString();
+        if (!isHost) {
+          socket.emit("party:error", { message: "Only the host can control playback synchronization." });
+          return;
+        }
 
         await WatchParty.updateOne(
           { partyId, status: "active" },
@@ -226,11 +262,20 @@ export const initSocketServer = (httpServer) => {
       }
     });
 
-    // 3. Playback Synchronization: Pause
+    // 3. Playback Synchronization: Pause (Host Only)
     socket.on("party:pause", async ({ partyId, currentTime }) => {
       try {
         if (!partyId) return;
         const time = typeof currentTime === "number" ? Math.max(0, currentTime) : 0;
+
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party) return;
+
+        const isHost = party.host.toString() === user._id.toString();
+        if (!isHost) {
+          socket.emit("party:error", { message: "Only the host can control playback synchronization." });
+          return;
+        }
 
         await WatchParty.updateOne(
           { partyId, status: "active" },
@@ -252,11 +297,20 @@ export const initSocketServer = (httpServer) => {
       }
     });
 
-    // 4. Playback Synchronization: Seek
+    // 4. Playback Synchronization: Seek (Host Only)
     socket.on("party:seek", async ({ partyId, currentTime }) => {
       try {
         if (!partyId) return;
         const time = typeof currentTime === "number" ? Math.max(0, currentTime) : 0;
+
+        const party = await WatchParty.findOne({ partyId, status: "active" });
+        if (!party) return;
+
+        const isHost = party.host.toString() === user._id.toString();
+        if (!isHost) {
+          socket.emit("party:error", { message: "Only the host can control playback synchronization." });
+          return;
+        }
 
         await WatchParty.updateOne(
           { partyId, status: "active" },
@@ -312,13 +366,34 @@ export const initSocketServer = (httpServer) => {
         const party = await WatchParty.findOne({ partyId, status: "active" });
         if (!party) return;
 
+        // Verify sender is a valid participant of this watch party
+        const isMember = party.participants.some(
+          (p) => p.user.toString() === user._id.toString()
+        );
+        if (!isMember) {
+          socket.emit("party:error", { message: "Only room participants can send chat messages." });
+          if (callback) callback({ error: "Not a room participant" });
+          return;
+        }
+
+        // Sanitize chat message to prevent stored/reflected XSS
+        const sanitizeChat = (str) =>
+          str
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#039;");
+
+        const cleanMessage = sanitizeChat(trimmed);
+
         const newMessage = await WatchPartyMessage.create({
           party: party._id,
           partyId,
           sender: user._id,
           senderName: user.name || user.channelname || "User",
           senderImage: user.image || "https://github.com/shadcn.png",
-          message: trimmed,
+          message: cleanMessage,
           type: "user",
         });
 
@@ -421,8 +496,13 @@ export const initSocketServer = (httpServer) => {
     });
 
     // 8. WebRTC Signaling: Offer
-    socket.on("webrtc:offer", ({ targetSocketId, offer, isScreenShare, screenTrackId, screenStreamId }) => {
+    socket.on("webrtc:offer", async ({ targetSocketId, offer, isScreenShare, screenTrackId, screenStreamId }) => {
       if (!targetSocketId || !offer) return;
+      if (socket.partyId) {
+        const roomSockets = await io.in(`party:${socket.partyId}`).fetchSockets();
+        const isInSameRoom = roomSockets.some((s) => s.id === targetSocketId);
+        if (!isInSameRoom) return;
+      }
       io.to(targetSocketId).emit("webrtc:offer", {
         senderSocketId: socket.id,
         senderUser: {
@@ -438,8 +518,13 @@ export const initSocketServer = (httpServer) => {
     });
 
     // 9. WebRTC Signaling: Answer
-    socket.on("webrtc:answer", ({ targetSocketId, answer }) => {
+    socket.on("webrtc:answer", async ({ targetSocketId, answer }) => {
       if (!targetSocketId || !answer) return;
+      if (socket.partyId) {
+        const roomSockets = await io.in(`party:${socket.partyId}`).fetchSockets();
+        const isInSameRoom = roomSockets.some((s) => s.id === targetSocketId);
+        if (!isInSameRoom) return;
+      }
       io.to(targetSocketId).emit("webrtc:answer", {
         senderSocketId: socket.id,
         answer,
@@ -447,8 +532,13 @@ export const initSocketServer = (httpServer) => {
     });
 
     // 10. WebRTC Signaling: ICE Candidate
-    socket.on("webrtc:ice-candidate", ({ targetSocketId, candidate }) => {
+    socket.on("webrtc:ice-candidate", async ({ targetSocketId, candidate }) => {
       if (!targetSocketId || !candidate) return;
+      if (socket.partyId) {
+        const roomSockets = await io.in(`party:${socket.partyId}`).fetchSockets();
+        const isInSameRoom = roomSockets.some((s) => s.id === targetSocketId);
+        if (!isInSameRoom) return;
+      }
       io.to(targetSocketId).emit("webrtc:ice-candidate", {
         senderSocketId: socket.id,
         candidate,
@@ -512,7 +602,11 @@ export const initSocketServer = (httpServer) => {
       try {
         if (!partyId) return;
         const party = await WatchParty.findOne({ partyId, status: "active" });
-        if (!party || party.host.toString() !== user._id.toString()) return;
+        if (!party) return;
+        if (party.host.toString() !== user._id.toString()) {
+          socket.emit("party:error", { message: "Only the host can start watch party recording." });
+          return;
+        }
 
         party.isRecording = true;
         party.recordedBy = user._id;
@@ -530,7 +624,11 @@ export const initSocketServer = (httpServer) => {
       try {
         if (!partyId) return;
         const party = await WatchParty.findOne({ partyId, status: "active" });
-        if (!party || party.host.toString() !== user._id.toString()) return;
+        if (!party) return;
+        if (party.host.toString() !== user._id.toString()) {
+          socket.emit("party:error", { message: "Only the host can stop watch party recording." });
+          return;
+        }
 
         party.isRecording = false;
         await party.save();

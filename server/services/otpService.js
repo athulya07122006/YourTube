@@ -126,7 +126,7 @@ export const createAndSendOTPChallenge = async ({
     expiresAt,
     cooldownSeconds: 60,
     emailSent: dispatchResult?.success || false,
-    emailError: dispatchResult?.error || null,
+    emailError: isTestMode ? (dispatchResult?.error || null) : null,
     ...(isTestMode ? { _testOtp: rawOtp } : {}),
   };
 };
@@ -137,11 +137,11 @@ export const createAndSendOTPChallenge = async ({
 export const resendOTP = async (challengeId, user) => {
   const challenge = await OTPChallenge.findOne({ challengeId, user: user._id });
   if (!challenge) {
-    return { success: false, error: "Challenge not found or invalid." };
+    return { success: false, error: "Your OTP has expired. Please request a new one." };
   }
 
   if (challenge.isUsed) {
-    return { success: false, error: "This security challenge has already been completed." };
+    return { success: false, error: "Your OTP has expired. Please request a new one." };
   }
 
   const now = new Date();
@@ -180,6 +180,14 @@ export const resendOTP = async (challengeId, user) => {
 
   const isTestMode = process.env.NODE_ENV === "test";
 
+  if (dispatchResult && !dispatchResult.success && !isTestMode) {
+    return {
+      success: false,
+      deliveryFailed: true,
+      error: "Unable to send the OTP right now. Please try again later.",
+    };
+  }
+
   return {
     success: true,
     challengeId,
@@ -199,43 +207,47 @@ export const resendOTP = async (challengeId, user) => {
  * - Single-use prevention.
  */
 export const verifyOTPChallenge = async ({ challengeId, user, submittedOtp }) => {
-  if (!submittedOtp || String(submittedOtp).trim().length !== 6) {
-    return { success: false, error: "Please enter a valid 6-digit verification code." };
+  if (!submittedOtp || String(submittedOtp).trim().length === 0) {
+    return { success: false, error: "Please enter the OTP.", isMissing: true };
+  }
+
+  if (String(submittedOtp).trim().length !== 6) {
+    return { success: false, error: "Incorrect OTP. Please try again.", isInvalid: true };
   }
 
   const challenge = await OTPChallenge.findOne({ challengeId, user: user._id });
   if (!challenge) {
-    return { success: false, error: "Invalid or expired security challenge." };
+    return { success: false, error: "Your OTP has expired. Please request a new one.", isNotFound: true };
   }
 
-  // 1. Check if already used
-  if (challenge.isUsed) {
-    return {
-      success: false,
-      error: "This verification code has already been used. Please log in again.",
-      isUsed: true,
-    };
-  }
-
-  // 2. Check expiration
-  if (new Date() > new Date(challenge.expiresAt)) {
-    challenge.isUsed = true;
-    await challenge.save();
-    return {
-      success: false,
-      error: "Verification code has expired. Please request a new code.",
-      isExpired: true,
-    };
-  }
-
-  // 3. Check max attempts
+  // 1. Check max attempts (Lockout enforcement)
   if (challenge.attempts >= challenge.maxAttempts) {
     challenge.isUsed = true;
     await challenge.save();
     return {
       success: false,
-      error: "Maximum verification attempts exceeded. For security, please log in again.",
+      error: "Too many incorrect attempts. Please try again later.",
       isBlocked: true,
+    };
+  }
+
+  // 2. Check if already used
+  if (challenge.isUsed) {
+    return {
+      success: false,
+      error: "Your OTP has expired. Please request a new one.",
+      isUsed: true,
+    };
+  }
+
+  // 3. Check expiration
+  if (new Date() > new Date(challenge.expiresAt)) {
+    challenge.isUsed = true;
+    await challenge.save();
+    return {
+      success: false,
+      error: "Your OTP has expired. Please request a new one.",
+      isExpired: true,
     };
   }
 
@@ -245,9 +257,19 @@ export const verifyOTPChallenge = async ({ challengeId, user, submittedOtp }) =>
     challenge.attempts += 1;
     await challenge.save();
     const remaining = challenge.maxAttempts - challenge.attempts;
+    if (remaining <= 0) {
+      challenge.isUsed = true;
+      await challenge.save();
+      return {
+        success: false,
+        error: "Too many incorrect attempts. Please try again later.",
+        isBlocked: true,
+        remainingAttempts: 0,
+      };
+    }
     return {
       success: false,
-      error: `Incorrect verification code. ${remaining} attempt${remaining === 1 ? "" : "s"} remaining.`,
+      error: "Incorrect OTP. Please try again.",
       remainingAttempts: remaining,
     };
   }

@@ -26,6 +26,7 @@ import {
   ArrowRight,
   Check,
   ExternalLink,
+  Gauge,
 } from "lucide-react";
 import { getVideoUrl, getVideoThumbnailUrl } from "@/lib/videoUrl";
 import axiosInstance from "@/lib/axiosinstance";
@@ -92,6 +93,9 @@ export function formatVideoTime(seconds: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
+export const PLAYBACK_SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+export type PlaybackSpeed = (typeof PLAYBACK_SPEED_OPTIONS)[number];
+
 export default function VideoPlayer({
   video,
   nextVideo,
@@ -127,6 +131,11 @@ export default function VideoPlayer({
   const [hasError, setHasError] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [retryKey, setRetryKey] = useState(0);
+
+  // Playback Speed State
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [isSpeedMenuOpen, setIsSpeedMenuOpen] = useState(false);
+  const speedMenuRef = useRef<HTMLDivElement>(null);
 
   // Gesture and Central HUD Animations
   const [gestureIndicator, setGestureIndicator] = useState<{
@@ -210,6 +219,49 @@ export default function VideoPlayer({
     videoRef.current.volume = volume;
     videoRef.current.muted = isMuted;
   }, [volume, isMuted]);
+
+  // Sync playback speed with video element
+  useEffect(() => {
+    if (!videoRef.current) return;
+    videoRef.current.playbackRate = playbackSpeed;
+  }, [playbackSpeed]);
+
+  // Close speed menu on outside click or Escape key
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        speedMenuRef.current &&
+        !speedMenuRef.current.contains(e.target as Node)
+      ) {
+        setIsSpeedMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && isSpeedMenuOpen) {
+        setIsSpeedMenuOpen(false);
+      }
+    };
+
+    if (isSpeedMenuOpen) {
+      document.addEventListener("mousedown", handleClickOutside);
+      window.addEventListener("keydown", handleKeyDown);
+    }
+
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isSpeedMenuOpen]);
+
+  const handleSpeedSelect = (speed: number) => {
+    setPlaybackSpeed(speed);
+    if (videoRef.current) {
+      videoRef.current.playbackRate = speed;
+    }
+    setIsSpeedMenuOpen(false);
+    triggerGesture("forward", `${speed}x Speed`);
+  };
 
   // Reset state when video changes
   useEffect(() => {
@@ -652,6 +704,7 @@ export default function VideoPlayer({
     const videoEl = videoRef.current;
     if (videoEl) {
       setDuration(videoEl.duration);
+      videoEl.playbackRate = playbackSpeed;
       setIsLoading(false);
     }
   };
@@ -702,6 +755,9 @@ export default function VideoPlayer({
   };
 
   const handlePlaying = () => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackSpeed;
+    }
     setIsBuffering(false);
     setIsLoading(false);
     setIsPlaying(true);
@@ -1405,8 +1461,56 @@ export default function VideoPlayer({
               </div>
             </div>
 
-            {/* Right Controls: Autoplay, Fullscreen */}
+            {/* Right Controls: Playback Speed, Autoplay, Fullscreen */}
             <div className="flex items-center gap-1 sm:gap-2">
+              {/* Playback Speed Control */}
+              <div className="relative" ref={speedMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsSpeedMenuOpen((prev) => !prev)}
+                  aria-label="Playback speed"
+                  title="Playback speed"
+                  aria-expanded={isSpeedMenuOpen}
+                  aria-haspopup="true"
+                  className="flex items-center gap-1 px-1.5 sm:px-2 py-1 rounded text-[11px] sm:text-xs font-medium hover:bg-white/20 transition-colors focus:outline-none focus:ring-1 focus:ring-red-500 text-white"
+                >
+                  <Gauge className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-200" />
+                  <span className="text-[11px] font-mono font-semibold">
+                    {playbackSpeed === 1 ? "1x" : `${playbackSpeed}x`}
+                  </span>
+                </button>
+
+                {isSpeedMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Playback speed options"
+                    className="absolute bottom-full mb-2 right-0 bg-neutral-900/95 backdrop-blur-md border border-white/10 rounded-lg py-1 shadow-2xl z-50 min-w-[125px] max-h-60 overflow-y-auto"
+                  >
+                    <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400 border-b border-white/10">
+                      Playback Speed
+                    </div>
+                    {PLAYBACK_SPEED_OPTIONS.map((speed) => (
+                      <button
+                        key={speed}
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleSpeedSelect(speed)}
+                        className={`w-full flex items-center justify-between px-3 py-1.5 text-xs text-left hover:bg-white/15 transition-colors ${
+                          playbackSpeed === speed
+                            ? "text-red-400 font-semibold bg-white/5"
+                            : "text-gray-200"
+                        }`}
+                      >
+                        <span>{speed === 1 ? "1x (Normal)" : `${speed}x`}</span>
+                        {playbackSpeed === speed && (
+                          <Check className="w-3.5 h-3.5 text-red-400 ml-2" />
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               {/* Autoplay Toggle */}
               <button
                 type="button"

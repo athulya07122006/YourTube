@@ -39,9 +39,18 @@ const downloadSchema = new mongoose.Schema(
       index: true,
     },
     downloadDate: {
-      type: String, // YYYY-MM-DD in UTC
+      type: String, // YYYY-MM-DD in IST
       required: true,
       index: true,
+    },
+    tokenConsumed: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+    consumedAt: {
+      type: Date,
+      default: null,
     },
   },
   {

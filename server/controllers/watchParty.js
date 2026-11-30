@@ -383,3 +383,46 @@ export const getPartyMessages = async (req, res) => {
     return res.status(500).json({ message: "Failed to fetch party messages." });
   }
 };
+
+/**
+ * GET /watch-party/ice-servers
+ * Configurable STUN / TURN servers without hardcoding credentials
+ */
+export const getIceServers = async (req, res) => {
+  const stunUrl = process.env.STUN_SERVER || "stun:stun.l.google.com:19302";
+  const stunUrl2 = "stun:stun1.l.google.com:19302";
+  const turnUrl = process.env.TURN_SERVER;
+  const turnSecret = process.env.TURN_SECRET;
+  const turnUsername = process.env.TURN_USERNAME;
+  const turnCredential = process.env.TURN_CREDENTIAL;
+
+  const iceServers = [
+    { urls: stunUrl },
+    { urls: stunUrl2 },
+  ];
+
+  if (turnUrl) {
+    if (turnSecret) {
+      // Ephemeral / time-limited TURN credentials (RFC 5766 / TURN REST API specification)
+      const expiry = Math.floor(Date.now() / 1000) + 24 * 3600; // 24 hours
+      const username = `${expiry}:${req.user?._id || "user"}`;
+      const hmac = crypto.createHmac("sha1", turnSecret);
+      hmac.update(username);
+      const credential = hmac.digest("base64");
+
+      iceServers.push({
+        urls: turnUrl.split(",").map((u) => u.trim()),
+        username,
+        credential,
+      });
+    } else if (turnUsername && turnCredential) {
+      iceServers.push({
+        urls: turnUrl.split(",").map((u) => u.trim()),
+        username: turnUsername,
+        credential: turnCredential,
+      });
+    }
+  }
+
+  return res.status(200).json({ iceServers });
+};

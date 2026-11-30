@@ -321,8 +321,14 @@ export const verifyPayment = async (req, res) => {
     }
 
     // Verify HMAC-SHA256 signature with key secret using crypto.timingSafeEqual
-    const secret =
-      process.env.RAZORPAY_KEY_SECRET || "dummy_secret_xyz12345";
+    const secret = process.env.RAZORPAY_KEY_SECRET;
+    if (!secret) {
+      if (process.env.NODE_ENV === "production") {
+        throw new Error("RAZORPAY_KEY_SECRET must be configured in production.");
+      }
+      return res.status(500).json({ message: "Payment gateway secret is not configured on server." });
+    }
+
     const payload = `${razorpay_order_id}|${razorpay_payment_id}`;
     const generatedSignature = crypto
       .createHmac("sha256", secret)
@@ -351,16 +357,16 @@ export const verifyPayment = async (req, res) => {
       });
     }
 
-    // Confirm status and amount from Razorpay
+    // Confirm status and amount from Razorpay: strictly reject uncaptured or merely authorized payments
     let paymentDetails = { method: "card", status: "captured" };
     try {
       const razorpay = getRazorpayInstance();
       const fetched = await razorpay.payments.fetch(razorpay_payment_id);
       if (fetched) {
         paymentDetails = fetched;
-        if (!["captured", "authorized"].includes(fetched.status)) {
+        if (fetched.status !== "captured") {
           return res.status(400).json({
-            message: `Payment status is ${fetched.status}. Expected captured.`,
+            message: `Payment status is '${fetched.status}'. Only successfully captured payments can activate subscriptions.`,
           });
         }
         if (fetched.amount !== payment.amount) {
@@ -370,9 +376,12 @@ export const verifyPayment = async (req, res) => {
         }
       }
     } catch (fetchErr) {
-      // In test mode or when mock key is used, fallback gracefully
-      if (process.env.NODE_ENV !== "test") {
-        console.warn("Could not fetch payment from Razorpay API:", fetchErr.message);
+      // In production, network errors must not grant access
+      if (process.env.NODE_ENV === "production") {
+        console.error("Could not fetch payment from Razorpay API:", fetchErr.message);
+        return res.status(502).json({
+          message: "Payment verification failed: could not confirm payment capture with Razorpay.",
+        });
       }
     }
 
@@ -420,23 +429,40 @@ export const handleRazorpayWebhook = async (req, res) => {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
     const signature = req.headers["x-razorpay-signature"] || "";
 
-    // Verify webhook signature on raw buffer if webhook secret is configured
-    if (webhookSecret) {
-      const shasum = crypto.createHmac("sha256", webhookSecret);
-      shasum.update(req.body); // raw buffer from express.raw()
-      const digest = shasum.digest("hex");
-
-      const isValid =
-        digest.length === signature.length &&
-        crypto.timingSafeEqual(Buffer.from(digest), Buffer.from(signature));
-
-      if (!isValid) {
-        console.warn("[Webhook] Invalid Razorpay webhook signature.");
-        return res.status(400).json({ message: "Invalid webhook signature." });
-      }
+    // Security: Never silently skip webhook signature verification
+    if (!webhookSecret) {
+      console.error("[Webhook] RAZORPAY_WEBHOOK_SECRET is not configured on server.");
+      return res.status(500).json({ message: "Webhook secret is not configured on server." });
     }
 
-    const event = JSON.parse(req.body.toString("utf8"));
+    if (!signature) {
+      return res.status(400).json({ message: "Missing X-Razorpay-Signature header." });
+    }
+
+    if (!req.body || (typeof req.body !== "string" && !Buffer.isBuffer(req.body))) {
+      return res.status(400).json({ message: "Invalid or empty webhook payload." });
+    }
+
+    // Verify webhook signature on raw buffer
+    const shasum = crypto.createHmac("sha256", webhookSecret);
+    shasum.update(req.body); // raw buffer from express.raw()
+    const digest = shasum.digest("hex");
+
+    const isValid =
+      digest.length === signature.length &&
+      crypto.timingSafeEqual(Buffer.from(digest), Buffer.from(signature));
+
+    if (!isValid) {
+      console.warn("[Webhook] Invalid Razorpay webhook signature.");
+      return res.status(400).json({ message: "Invalid webhook signature." });
+    }
+
+    let event;
+    try {
+      event = JSON.parse(req.body.toString("utf8"));
+    } catch (parseErr) {
+      return res.status(400).json({ message: "Malformed JSON payload in webhook." });
+    }
     const eventName = event.event;
 
     if (eventName === "payment.captured" || eventName === "order.paid") {
@@ -466,12 +492,42 @@ export const handleRazorpayWebhook = async (req, res) => {
           }
         );
       }
+    } else if (
+      eventName === "refund.processed" ||
+      eventName === "refund.created" ||
+      eventName === "payment.refunded"
+    ) {
+      // Reversal/Refund handling: revoke premium benefits and mark payment refunded
+      const paymentEntity = event.payload?.payment?.entity;
+      const orderId = paymentEntity?.order_id;
+      const paymentId = paymentEntity?.id;
+
+      const query = orderId
+        ? { razorpayOrderId: orderId }
+        : { razorpayPaymentId: paymentId };
+      const paymentDoc = await Payment.findOne(query);
+
+      if (paymentDoc) {
+        paymentDoc.status = "refunded";
+        paymentDoc.failureReason = "Payment refunded via webhook";
+        await paymentDoc.save();
+
+        const user = await User.findById(paymentDoc.user);
+        if (user && user.plan === paymentDoc.plan) {
+          user.plan = "free";
+          user.planExpiresAt = new Date(); // Revoke premium immediately
+          await user.save();
+          console.log(
+            `[Payment] Revoked subscription benefits for user ${user._id} due to refund.`
+          );
+        }
+      }
     }
 
     return res.status(200).json({ status: "ok" });
   } catch (error) {
     console.error("handleRazorpayWebhook error:", error);
-    return res.status(200).json({ status: "error_handled" });
+    return res.status(500).json({ message: "Webhook internal processing error." });
   }
 };
 

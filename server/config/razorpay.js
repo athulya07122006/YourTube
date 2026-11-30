@@ -7,10 +7,24 @@ import {
 
 /**
  * Returns a configured Razorpay instance.
+ * Fails safely if credentials are missing in production.
  */
 export const getRazorpayInstance = () => {
-  const key_id = process.env.RAZORPAY_KEY_ID || "rzp_test_dummy";
-  const key_secret = process.env.RAZORPAY_KEY_SECRET || "dummy_secret_xyz12345";
+  const key_id = process.env.RAZORPAY_KEY_ID;
+  const key_secret = process.env.RAZORPAY_KEY_SECRET;
+
+  if (!key_id || !key_secret) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error(
+        "Razorpay credentials (RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET) must be set in production environment."
+      );
+    }
+    // Return dummy instance only for local test execution
+    return new Razorpay({
+      key_id: key_id || "rzp_test_placeholder",
+      key_secret: key_secret || "rzp_secret_placeholder",
+    });
+  }
 
   return new Razorpay({
     key_id,

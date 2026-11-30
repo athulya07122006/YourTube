@@ -308,15 +308,23 @@ async function runWatchPartyUIAndHandRaiseTests() {
     assert.strictEqual(playData.currentTime, 33.5);
     console.log("   ✅ Video Playback Sync (Play @ 33.5s) verified.");
 
-    // Playback Sync: Pause at 51.0s
-    const pausePromiseA = new Promise((resolve) => {
-      socketA.on("party:pause", (data) => resolve(data));
+    // Playback Sync: Non-host Account B attempt rejected by host-only control rule
+    const nonHostErrorPromise = new Promise((resolve) => {
+      socketB.once("party:error", (err) => resolve(err));
     });
-
     socketB.emit("party:pause", { partyId, currentTime: 51.0 });
-    const pauseData = await pausePromiseA;
+    const nonHostErr = await nonHostErrorPromise;
+    assert.strictEqual(nonHostErr.message, "Only the host can control playback synchronization.");
+    console.log("   ✅ Security verified: Non-host pause attempt rejected with party:error.");
+
+    // Playback Sync: Host Account A pauses at 51.0s
+    const pausePromiseB = new Promise((resolve) => {
+      socketB.once("party:pause", (data) => resolve(data));
+    });
+    socketA.emit("party:pause", { partyId, currentTime: 51.0 });
+    const pauseData = await pausePromiseB;
     assert.strictEqual(pauseData.currentTime, 51.0);
-    console.log("   ✅ Video Playback Sync (Pause @ 51.0s) verified.\n");
+    console.log("   ✅ Video Playback Sync (Host Pause @ 51.0s) verified.\n");
 
     // 7. Participant Disconnect & Automatic Hand Clearing
     console.log("👉 [7/7] Testing Participant Disconnect & Hand State Cleanup...");

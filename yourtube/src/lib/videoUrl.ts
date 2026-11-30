@@ -16,12 +16,19 @@ export function getVideoUrl(filepath?: string): string {
   let backendBase =
     process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:5000";
 
-  // Dynamic LAN fallback for multi-device access (e.g. testing across Laptop & PC)
+  // Dynamic LAN fallback only when on a local private network
   if (typeof window !== "undefined") {
     const host = window.location.hostname;
-    if (host && host !== "localhost" && host !== "127.0.0.1") {
+    const isPrivateLan = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+    if (isPrivateLan && (!backendBase || backendBase.includes("localhost"))) {
       backendBase = `http://${host}:5000`;
     }
+  }
+
+  // Handle Cloudflare R2 object key URIs
+  if (normalized.startsWith("r2://")) {
+    const key = normalized.replace("r2://", "");
+    return `${backendBase}/video/stream-key/${encodeURIComponent(key)}`;
   }
 
   const cleanPath = normalized.startsWith("/")

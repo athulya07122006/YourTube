@@ -42,9 +42,9 @@ import { getVideoUrl } from "@/lib/videoUrl";
 import { formatVideoTime } from "@/components/Videopplayer";
 import { toast } from "sonner";
 
-const ICE_SERVERS: RTCConfiguration = {
+const DEFAULT_ICE_SERVERS: RTCConfiguration = {
   iceServers: [
-    { urls: "stun:stun.l.google.com:19302" },
+    { urls: process.env.NEXT_PUBLIC_STUN_SERVER || "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
   ],
 };
@@ -80,6 +80,8 @@ export default function WatchPartyRoomPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"chat" | "participants">("chat");
+  const [mobileTab, setMobileTab] = useState<"video" | "chat" | "participants">("video");
+  const [hasUnreadChat, setHasUnreadChat] = useState(false);
 
   // Video Playback Synchronizer State
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -114,6 +116,7 @@ export default function WatchPartyRoomPage() {
   const audioContextRef = useRef<AudioContext | null>(null);
 
   // WebRTC Mesh Peers & Screen Sharing Senders
+  const iceServersRef = useRef<RTCConfiguration>(DEFAULT_ICE_SERVERS);
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const screenSendersRef = useRef<Map<string, RTCRtpSender>>(new Map());
   const screenShareInfoRef = useRef<{
@@ -282,10 +285,28 @@ export default function WatchPartyRoomPage() {
     };
   }, []);
 
+  // Dynamic ICE server resolution (STUN + backend-generated temporary TURN credentials)
+  useEffect(() => {
+    let mounted = true;
+    axiosInstance
+      .get("/watch-party/ice-servers")
+      .then((res) => {
+        if (mounted && res.data?.iceServers && Array.isArray(res.data.iceServers)) {
+          iceServersRef.current = { iceServers: res.data.iceServers };
+        }
+      })
+      .catch((err) => {
+        console.warn("[WebRTC] Using default STUN servers:", err.message);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   // WebRTC Helper: Create Peer Connection for a remote socket
   const createPeerConnection = useCallback(
     (remoteSocketId: string, remoteUser: any) => {
-      const pc = new RTCPeerConnection(ICE_SERVERS);
+      const pc = new RTCPeerConnection(iceServersRef.current);
       peerConnectionsRef.current.set(remoteSocketId, pc);
 
       // Add local tracks to peer connection
@@ -384,10 +405,11 @@ export default function WatchPartyRoomPage() {
     let backendUrl =
       process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:5000";
 
-    // Dynamic LAN host resolution for multi-device access (e.g. testing across Laptop & PC)
+    // Dynamic LAN host resolution only when running on a local private network
     if (typeof window !== "undefined") {
       const host = window.location.hostname;
-      if (host && host !== "localhost" && host !== "127.0.0.1") {
+      const isPrivateLan = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host);
+      if (isPrivateLan && (!backendUrl || backendUrl.includes("localhost"))) {
         backendUrl = `http://${host}:5000`;
       }
     }
@@ -738,6 +760,7 @@ export default function WatchPartyRoomPage() {
     // Real-Time Chat Message
     socket.on("party:chat", (msg: ChatMessage) => {
       setMessages((prev) => [...prev, msg]);
+      setHasUnreadChat(true);
     });
 
     // Remote Media State (mic/camera toggle of others)
@@ -1266,23 +1289,23 @@ export default function WatchPartyRoomPage() {
   return (
     <div className="min-h-screen bg-background text-foreground flex flex-col">
       {/* Top Session Header Banner */}
-      <header className="border-b border-border bg-card/60 backdrop-blur-md px-4 py-2.5 flex items-center justify-between sticky top-0 z-40">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-red-600 to-rose-600 text-white flex items-center justify-center shadow-md shadow-red-600/20 font-bold">
-            <Users className="w-5 h-5" />
+      <header className="border-b border-border bg-card/60 backdrop-blur-md px-3 sm:px-4 py-2 sm:py-2.5 flex items-center justify-between sticky top-0 z-40">
+        <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-tr from-red-600 to-rose-600 text-white flex items-center justify-center shadow-md shadow-red-600/20 font-bold flex-shrink-0">
+            <Users className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="font-bold text-sm sm:text-base line-clamp-1">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2">
+              <h1 className="font-bold text-xs sm:text-base truncate">
                 {party.title || targetVideo?.videotitle || "Watch Party"}
               </h1>
               {isHost && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-500 border border-amber-500/30 flex items-center gap-1">
+                <span className="px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-amber-500/20 text-amber-500 border border-amber-500/30 flex items-center gap-1 flex-shrink-0">
                   <Crown className="w-3 h-3" /> Host
                 </span>
               )}
             </div>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-[10px] sm:text-xs text-muted-foreground truncate hidden sm:block">
               Hosted by{" "}
               <strong className="text-foreground">
                 {party.host?.name || party.host?.channelname || "Host"}
@@ -1293,15 +1316,15 @@ export default function WatchPartyRoomPage() {
         </div>
 
         {/* Action Controls & Invite Sharing */}
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
           {/* Participants Count Pill */}
-          <div className="flex items-center gap-1.5 px-3 py-1 bg-muted rounded-full border border-border text-xs font-semibold">
+          <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 bg-muted rounded-full border border-border text-xs font-semibold">
             <Users className="w-3.5 h-3.5 text-red-600" />
             <span>Participants ({activeParticipants.length})</span>
           </div>
 
           {/* Invite Code Pill */}
-          <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 bg-muted rounded-full border border-border text-xs font-mono font-semibold">
+          <div className="hidden md:flex items-center gap-1.5 px-3 py-1 bg-muted rounded-full border border-border text-xs font-mono font-semibold">
             <span className="text-muted-foreground text-[10px]">CODE:</span>
             <span>{party.inviteCode}</span>
             <button
@@ -1321,7 +1344,7 @@ export default function WatchPartyRoomPage() {
             size="sm"
             variant="outline"
             onClick={copyInviteLink}
-            className="text-xs rounded-full gap-1.5 border-border"
+            className="text-xs rounded-full gap-1 border-border px-2.5 sm:px-3 h-8 sm:h-9"
           >
             {copiedLink ? (
               <Check className="w-3.5 h-3.5 text-green-500" />
@@ -1336,7 +1359,7 @@ export default function WatchPartyRoomPage() {
               size="sm"
               variant="destructive"
               onClick={handleEndParty}
-              className="text-xs rounded-full bg-red-600 hover:bg-red-700 text-white font-medium gap-1"
+              className="text-xs rounded-full bg-red-600 hover:bg-red-700 text-white font-medium gap-1 px-2.5 sm:px-3 h-8 sm:h-9"
             >
               <PhoneOff className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">End Party</span>
@@ -1346,7 +1369,7 @@ export default function WatchPartyRoomPage() {
               size="sm"
               variant="outline"
               onClick={handleLeaveParty}
-              className="text-xs rounded-full hover:bg-red-50 hover:text-red-600 hover:border-red-200 gap-1"
+              className="text-xs rounded-full hover:bg-red-50 hover:text-red-600 hover:border-red-200 gap-1 px-2.5 sm:px-3 h-8 sm:h-9"
             >
               <PhoneOff className="w-3.5 h-3.5" />
               <span>Leave</span>
@@ -1365,13 +1388,95 @@ export default function WatchPartyRoomPage() {
         </div>
       )}
 
-      {/* Main Party Room: Side-by-side flex layout with fixed viewport height for laptops */}
-      <div className="flex-1 max-w-[1800px] w-full mx-auto p-2 sm:p-3 flex flex-row gap-3 h-[calc(100vh-3rem-3.5rem)] overflow-hidden">
+      {/* Mobile Accessible Navigation Tabs (Visible only below lg breakpoint) */}
+      <div className="flex lg:hidden border-b border-border bg-card/95 backdrop-blur-md px-2 py-1.5 sticky top-[49px] sm:top-[53px] z-30 justify-around">
+        <button
+          onClick={() => setMobileTab("video")}
+          aria-label="View Video Presentation"
+          className={`flex-1 py-1.5 px-2 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 rounded-lg transition-all ${
+            mobileTab === "video"
+              ? "bg-red-600 text-white shadow-sm"
+              : "text-muted-foreground hover:text-foreground hover:bg-muted"
+          }`}
+        >
+          <VideoIcon className="w-3.5 h-3.5" />
+          <span>Video</span>
+        </button>
+
+        <button
+          onClick={() => {
+            setMobileTab("chat");
+            setActiveTab("chat");
+            setHasUnreadChat(false);
+          }}
+          aria-label="View Live Chat"
+          className={`flex-1 py-1.5 px-2 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 rounded-lg transition-all relative ${
+            mobileTab === "chat"
+              ? "bg-red-600 text-white shadow-sm"
+              : "text-muted-foreground hover:text-foreground hover:bg-muted"
+          }`}
+        >
+          <MessageSquare className="w-3.5 h-3.5" />
+          <span>Chat</span>
+          {messages.length > 0 && (
+            <span
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                mobileTab === "chat"
+                  ? "bg-white/20 text-white"
+                  : "bg-muted text-muted-foreground"
+              }`}
+            >
+              {messages.length}
+            </span>
+          )}
+          {hasUnreadChat && mobileTab !== "chat" && (
+            <span className="w-2 h-2 rounded-full bg-red-500 absolute top-1.5 right-3 animate-ping" />
+          )}
+        </button>
+
+        <button
+          onClick={() => {
+            setMobileTab("participants");
+            setActiveTab("participants");
+          }}
+          aria-label="View Participants"
+          className={`flex-1 py-1.5 px-2 text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 rounded-lg transition-all ${
+            mobileTab === "participants"
+              ? "bg-red-600 text-white shadow-sm"
+              : "text-muted-foreground hover:text-foreground hover:bg-muted"
+          }`}
+        >
+          <Users className="w-3.5 h-3.5" />
+          <span>People</span>
+          <span
+            className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+              mobileTab === "participants"
+                ? "bg-white/20 text-white"
+                : "bg-muted text-muted-foreground"
+            }`}
+          >
+            {activeParticipants.length}
+          </span>
+        </button>
+      </div>
+
+      {/* Main Party Room: Side-by-side flex layout on desktop (lg+), responsive single-view on mobile */}
+      <div className="flex-1 max-w-[1800px] w-full mx-auto p-1.5 sm:p-3 flex flex-col lg:flex-row gap-2.5 sm:gap-3 h-[calc(100vh-7.5rem)] sm:h-[calc(100vh-8rem)] lg:h-[calc(100vh-3rem-3.5rem)] pb-16 sm:pb-20 lg:pb-0 overflow-hidden">
         {/* Left Section: Video / Presentation & Participant Video Call Tiles */}
-        <div className="flex-1 min-w-0 flex flex-col gap-2.5 h-full overflow-y-auto pr-1">
+        <div
+          className={`flex-1 min-w-0 flex-col gap-2.5 h-full overflow-y-auto pr-0 sm:pr-1 ${
+            mobileTab === "video" || mobileTab === "participants"
+              ? "flex"
+              : "hidden lg:flex"
+          }`}
+        >
           {/* Screen Sharing Presentation Area (Visible to both presenter and viewer) */}
           {(isScreenSharing || remoteScreenStream) && (
-            <div className="relative aspect-video max-h-[46vh] w-full max-w-4xl mx-auto bg-neutral-950 rounded-xl overflow-hidden border-2 border-red-500 shadow-2xl flex items-center justify-center flex-shrink-0">
+            <div
+              className={`relative aspect-video max-h-[46vh] w-full max-w-4xl mx-auto bg-neutral-950 rounded-xl overflow-hidden border-2 border-red-500 shadow-2xl items-center justify-center flex-shrink-0 ${
+                mobileTab === "video" ? "flex" : "hidden lg:flex"
+              }`}
+            >
               <video
                 ref={(el) => {
                   if (el) {
@@ -1401,7 +1506,11 @@ export default function WatchPartyRoomPage() {
           )}
 
           {/* Synchronized HTML5 Video Player Container */}
-          <div className="relative aspect-video max-h-[44vh] w-full max-w-4xl mx-auto bg-black rounded-xl overflow-hidden shadow-xl border border-border group select-none flex-shrink-0">
+          <div
+            className={`relative aspect-video max-h-[44vh] sm:max-h-[48vh] lg:max-h-[52vh] w-full max-w-4xl mx-auto bg-black rounded-xl overflow-hidden shadow-xl border border-border group select-none flex-shrink-0 ${
+              mobileTab === "video" ? "flex flex-col" : "hidden lg:flex lg:flex-col"
+            }`}
+          >
             <video
               ref={videoRef}
               src={videoSrc}
@@ -1517,7 +1626,11 @@ export default function WatchPartyRoomPage() {
           </div>
 
           {/* Video Call Conference Grid (Displays ALL Active Participants) */}
-          <div className="bg-card border border-border rounded-xl p-2.5 shadow-sm flex flex-col flex-1 min-h-[140px]">
+          <div
+            className={`bg-card border border-border rounded-xl p-2.5 shadow-sm flex-col flex-1 min-h-[140px] ${
+              mobileTab === "participants" ? "flex" : "hidden lg:flex"
+            }`}
+          >
             <div className="flex items-center justify-between mb-2 px-1 flex-shrink-0">
               <h2 className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
                 <Users className="w-3.5 h-3.5 text-red-600" />
@@ -1528,7 +1641,7 @@ export default function WatchPartyRoomPage() {
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 flex-1 min-h-0 overflow-y-auto">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 flex-1 min-h-0 overflow-y-auto">
               {activeParticipants.map((p) => {
                 const isMe = p.user?.toString() === user?._id?.toString();
                 const participantIsHost =
@@ -1694,8 +1807,12 @@ export default function WatchPartyRoomPage() {
           </div>
         </div>
 
-        {/* Right Section: Compact Chat Sidebar (280px-320px, Permanently visible, Never scrolled by page) */}
-        <div className="w-72 sm:w-80 md:w-80 lg:w-80 xl:w-84 flex-shrink-0 h-full flex flex-col bg-card border border-border rounded-xl shadow-md overflow-hidden">
+        {/* Right Section: Compact Chat Sidebar (Visible on desktop; on mobile visible when mobileTab === 'chat') */}
+        <div
+          className={`w-full lg:w-80 xl:w-84 flex-shrink-0 h-full flex-col bg-card border border-border rounded-xl shadow-md overflow-hidden ${
+            mobileTab === "chat" ? "flex" : "hidden lg:flex"
+          }`}
+        >
           {/* Tab Selector Header */}
           <div className="flex border-b border-border bg-muted/30 flex-shrink-0 h-9">
             <button
@@ -1902,16 +2019,16 @@ export default function WatchPartyRoomPage() {
       </div>
 
       {/* Floating Bottom Media Bar (Mute, Camera, Raise Hand, Screen Share, Record, Leave) */}
-      <footer className="fixed bottom-0 inset-x-0 bg-card/95 backdrop-blur-xl border-t border-border p-2.5 sm:p-3 z-50 flex items-center justify-center gap-2 sm:gap-3.5 shadow-2xl">
+      <footer className="fixed bottom-0 inset-x-0 bg-card/95 backdrop-blur-xl border-t border-border p-1.5 sm:p-2.5 z-50 flex items-center justify-center gap-1.5 sm:gap-3.5 shadow-2xl">
         {/* Mic Toggle */}
         <Button
           onClick={toggleAudio}
           variant={audioEnabled ? "outline" : "destructive"}
           size="sm"
-          className="rounded-full w-11 h-11 p-0 shadow-md transition-transform hover:scale-105"
+          className="rounded-full w-9 h-9 sm:w-11 sm:h-11 p-0 shadow-md transition-transform hover:scale-105"
           title={audioEnabled ? "Mute Microphone" : "Unmute Microphone"}
         >
-          {audioEnabled ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+          {audioEnabled ? <Mic className="w-4 h-4 sm:w-5 sm:h-5" /> : <MicOff className="w-4 h-4 sm:w-5 sm:h-5" />}
         </Button>
 
         {/* Camera Toggle */}
@@ -1919,13 +2036,13 @@ export default function WatchPartyRoomPage() {
           onClick={toggleVideo}
           variant={videoEnabled ? "outline" : "destructive"}
           size="sm"
-          className="rounded-full w-11 h-11 p-0 shadow-md transition-transform hover:scale-105"
+          className="rounded-full w-9 h-9 sm:w-11 sm:h-11 p-0 shadow-md transition-transform hover:scale-105"
           title={videoEnabled ? "Turn Off Camera" : "Turn On Camera"}
         >
           {videoEnabled ? (
-            <VideoIcon className="w-5 h-5" />
+            <VideoIcon className="w-4 h-4 sm:w-5 sm:h-5" />
           ) : (
-            <VideoOff className="w-5 h-5" />
+            <VideoOff className="w-4 h-4 sm:w-5 sm:h-5" />
           )}
         </Button>
 
@@ -1934,15 +2051,15 @@ export default function WatchPartyRoomPage() {
           onClick={toggleRaiseHand}
           variant={isHandRaised ? "default" : "outline"}
           size="sm"
-          className={`rounded-full px-4 h-11 gap-2 shadow-md transition-transform hover:scale-105 ${
+          className={`rounded-full px-2.5 sm:px-4 h-9 sm:h-11 gap-1 sm:gap-2 shadow-md transition-transform hover:scale-105 ${
             isHandRaised
               ? "bg-amber-500 hover:bg-amber-600 text-black font-bold ring-2 ring-amber-400 shadow-amber-500/30"
               : "border-border text-foreground hover:bg-muted"
           }`}
           title={isHandRaised ? "Lower Hand" : "Raise Hand"}
         >
-          <Hand className={`w-5 h-5 ${isHandRaised ? "text-black fill-black" : "text-amber-500"}`} />
-          <span className="text-xs font-bold hidden sm:inline">
+          <Hand className={`w-4 h-4 sm:w-5 sm:h-5 ${isHandRaised ? "text-black fill-black" : "text-amber-500"}`} />
+          <span className="text-[11px] sm:text-xs font-bold hidden sm:inline">
             {isHandRaised ? "Lower Hand" : "Raise Hand"}
           </span>
         </Button>
@@ -1952,15 +2069,15 @@ export default function WatchPartyRoomPage() {
           onClick={toggleScreenShare}
           variant={isScreenSharing ? "default" : "outline"}
           size="sm"
-          className={`rounded-full w-11 h-11 p-0 shadow-md transition-transform hover:scale-105 ${
+          className={`rounded-full w-9 h-9 sm:w-11 sm:h-11 p-0 shadow-md transition-transform hover:scale-105 ${
             isScreenSharing ? "bg-red-600 hover:bg-red-700 text-white" : ""
           }`}
           title={isScreenSharing ? "Stop Sharing Screen" : "Share Screen"}
         >
           {isScreenSharing ? (
-            <MonitorOff className="w-5 h-5" />
+            <MonitorOff className="w-4 h-4 sm:w-5 sm:h-5" />
           ) : (
-            <Monitor className="w-5 h-5" />
+            <Monitor className="w-4 h-4 sm:w-5 sm:h-5" />
           )}
         </Button>
 
@@ -1970,7 +2087,7 @@ export default function WatchPartyRoomPage() {
             onClick={toggleRecording}
             variant={isRecording ? "destructive" : "outline"}
             size="sm"
-            className={`rounded-full px-4 h-11 gap-2 shadow-md transition-transform hover:scale-105 ${
+            className={`rounded-full px-2.5 sm:px-4 h-9 sm:h-11 gap-1 sm:gap-2 shadow-md transition-transform hover:scale-105 ${
               isRecording ? "animate-pulse" : ""
             }`}
             title={
@@ -1979,8 +2096,8 @@ export default function WatchPartyRoomPage() {
                 : "Record Session (Host Only)"
             }
           >
-            <CircleDot className={`w-5 h-5 ${isRecording ? "text-white" : "text-red-500"}`} />
-            <span className="text-xs font-bold hidden sm:inline">
+            <CircleDot className={`w-4 h-4 sm:w-5 sm:h-5 ${isRecording ? "text-white" : "text-red-500"}`} />
+            <span className="text-[11px] sm:text-xs font-bold hidden sm:inline">
               {isRecording ? "Recording..." : "Record"}
             </span>
           </Button>
@@ -1991,9 +2108,9 @@ export default function WatchPartyRoomPage() {
           onClick={isHost ? handleEndParty : handleLeaveParty}
           variant="destructive"
           size="sm"
-          className="rounded-full px-5 h-11 gap-2 bg-red-600 hover:bg-red-700 shadow-md transition-transform hover:scale-105 font-semibold text-xs"
+          className="rounded-full px-3 sm:px-5 h-9 sm:h-11 gap-1.5 sm:gap-2 bg-red-600 hover:bg-red-700 shadow-md transition-transform hover:scale-105 font-semibold text-xs"
         >
-          <PhoneOff className="w-4 h-4" />
+          <PhoneOff className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           <span>{isHost ? "End Party" : "Leave"}</span>
         </Button>
       </footer>

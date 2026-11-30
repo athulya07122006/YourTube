@@ -54,6 +54,10 @@ export default function VerifyLoginPage() {
           const diffSec = Math.max(0, Math.floor((new Date(parsed.expiresAt).getTime() - Date.now()) / 1000));
           setSecondsRemaining(diffSec || 300);
         }
+
+        if (typeof parsed.cooldownSeconds === "number") {
+          setCooldown(parsed.cooldownSeconds);
+        }
       } catch (e) {
         sessionStorage.removeItem("otp_challenge");
         router.replace("/");
@@ -80,11 +84,14 @@ export default function VerifyLoginPage() {
   }, [cooldown]);
 
   const handleDigitChange = (index: number, value: string) => {
+    if (errorMsg) setErrorMsg(null);
     const cleanValue = value.replace(/\D/g, "");
     if (!cleanValue) {
-      const nextDigits = [...otpDigits];
-      nextDigits[index] = "";
-      setOtpDigits(nextDigits);
+      setOtpDigits((prev) => {
+        const nextDigits = [...prev];
+        nextDigits[index] = "";
+        return nextDigits;
+      });
       return;
     }
 
@@ -96,9 +103,11 @@ export default function VerifyLoginPage() {
       return;
     }
 
-    const nextDigits = [...otpDigits];
-    nextDigits[index] = cleanValue.slice(-1);
-    setOtpDigits(nextDigits);
+    setOtpDigits((prev) => {
+      const nextDigits = [...prev];
+      nextDigits[index] = cleanValue.slice(-1);
+      return nextDigits;
+    });
 
     // Auto-advance to next input
     if (index < 5 && cleanValue) {
@@ -107,6 +116,7 @@ export default function VerifyLoginPage() {
   };
 
   const handleKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (errorMsg) setErrorMsg(null);
     if (e.key === "Backspace" && !otpDigits[index] && index > 0) {
       inputRefs.current[index - 1]?.focus();
     }
@@ -114,15 +124,27 @@ export default function VerifyLoginPage() {
 
   const handleVerify = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (loading || resending) return;
+
     const fullOtp = otpDigits.join("");
 
-    if (fullOtp.length !== 6) {
-      setErrorMsg("Please enter all 6 digits of your verification code.");
+    if (fullOtp.length === 0) {
+      setErrorMsg("Please enter the OTP.");
+      return;
+    }
+
+    if (fullOtp.length < 6) {
+      setErrorMsg("Incorrect OTP. Please try again.");
+      return;
+    }
+
+    if (secondsRemaining <= 0) {
+      setErrorMsg("Your OTP has expired. Please request a new one.");
       return;
     }
 
     if (!challenge?.challengeId) {
-      setErrorMsg("Security challenge session expired. Please sign in again.");
+      setErrorMsg("Your OTP has expired. Please request a new one.");
       return;
     }
 
@@ -149,20 +171,28 @@ export default function VerifyLoginPage() {
         completeOtpVerification(res.data.user);
         router.replace("/");
       } else {
-        setErrorMsg(res.data?.message || "Verification failed. Please check the code.");
+        setErrorMsg(res.data?.message || "Incorrect OTP. Please try again.");
       }
     } catch (err: any) {
       console.error("Verification error:", err);
-      const msg = err.response?.data?.message || "Incorrect verification code. Please try again.";
-      setErrorMsg(msg);
-      toast.error(msg);
+      if (!err.response || err.code === "ERR_NETWORK" || err.message?.toLowerCase().includes("network")) {
+        setErrorMsg("Something went wrong. Please check your connection and try again.");
+      } else if (err.response?.status === 429 || err.response?.data?.isBlocked) {
+        setErrorMsg("Too many incorrect attempts. Please try again later.");
+      } else if (err.response?.status === 410 || err.response?.data?.isExpired) {
+        setErrorMsg("Your OTP has expired. Please request a new one.");
+      } else if (err.response?.data?.message === "Please enter the OTP.") {
+        setErrorMsg("Please enter the OTP.");
+      } else {
+        setErrorMsg(err.response?.data?.message || "Incorrect OTP. Please try again.");
+      }
     } finally {
       setLoading(false);
     }
   };
 
   const handleResend = async () => {
-    if (cooldown > 0 || !challenge?.challengeId) return;
+    if (cooldown > 0 || !challenge?.challengeId || resending || loading) return;
 
     setResending(true);
     setErrorMsg(null);
@@ -188,12 +218,16 @@ export default function VerifyLoginPage() {
         setOtpDigits(["", "", "", "", "", ""]);
         inputRefs.current[0]?.focus();
       } else {
-        toast.error(res.data?.message || "Could not resend code.");
+        setErrorMsg(res.data?.message || "Unable to send the OTP right now. Please try again later.");
       }
     } catch (err: any) {
-      const msg = err.response?.data?.message || "Failed to resend code.";
-      toast.error(msg);
-      setErrorMsg(msg);
+      if (!err.response || err.code === "ERR_NETWORK" || err.message?.toLowerCase().includes("network")) {
+        setErrorMsg("Something went wrong. Please check your connection and try again.");
+      } else if (err.response?.status === 429) {
+        setErrorMsg(err.response?.data?.message || "Too many incorrect attempts. Please try again later.");
+      } else {
+        setErrorMsg("Unable to send the OTP right now. Please try again later.");
+      }
     } finally {
       setResending(false);
     }
@@ -206,8 +240,8 @@ export default function VerifyLoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl border border-gray-200/80 shadow-md max-w-md w-full p-8 space-y-6">
+    <div className="min-h-screen bg-gray-50 flex items-center justify-center p-3 sm:p-4">
+      <div className="bg-white rounded-2xl border border-gray-200/80 shadow-md max-w-md w-full p-4 sm:p-8 space-y-6">
         {/* Brand & Security Header */}
         <div className="text-center space-y-2">
           <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-50 text-red-600 text-xs font-semibold">
@@ -247,8 +281,8 @@ export default function VerifyLoginPage() {
         </div>
 
         {/* OTP Input Form */}
-        <form onSubmit={handleVerify} className="space-y-6">
-          <div className="flex justify-center gap-2.5">
+        <form onSubmit={handleVerify} className="space-y-5">
+          <div className="flex justify-center gap-1.5 sm:gap-2.5">
             {otpDigits.map((digit, idx) => (
               <input
                 key={idx}
@@ -258,15 +292,28 @@ export default function VerifyLoginPage() {
                 type="text"
                 inputMode="numeric"
                 maxLength={1}
+                aria-label={`Digit ${idx + 1} of 6`}
                 value={digit}
                 onChange={(e) => handleDigitChange(idx, e.target.value)}
                 onKeyDown={(e) => handleKeyDown(idx, e)}
-                className="w-11 h-12 text-center text-xl font-bold rounded-lg border border-gray-300 focus:border-red-600 focus:ring-2 focus:ring-red-600/20 outline-none transition-all"
+                className="w-10 h-12 sm:w-12 sm:h-14 text-center text-xl sm:text-2xl font-bold rounded-xl border border-gray-300 focus:border-red-600 focus:ring-2 focus:ring-red-600/20 outline-none transition-all disabled:opacity-50 disabled:bg-gray-100"
                 disabled={loading}
                 autoFocus={idx === 0}
               />
             ))}
           </div>
+
+          {/* Error Message Alert: Directly below OTP inputs */}
+          {errorMsg && (
+            <div
+              role="alert"
+              aria-live="polite"
+              className="flex items-start gap-2.5 p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 animate-fadeIn"
+            >
+              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5 text-red-600" />
+              <span className="font-medium leading-relaxed">{errorMsg}</span>
+            </div>
+          )}
 
           {/* Expiration Timer & Resend Controls */}
           <div className="flex items-center justify-between text-xs pt-1">
@@ -283,7 +330,7 @@ export default function VerifyLoginPage() {
               variant="ghost"
               size="sm"
               onClick={handleResend}
-              disabled={cooldown > 0 || resending}
+              disabled={cooldown > 0 || resending || loading}
               className="text-xs h-7 text-gray-600 hover:text-red-600"
             >
               {resending ? (
@@ -296,18 +343,10 @@ export default function VerifyLoginPage() {
             </Button>
           </div>
 
-          {/* Error Message Alert */}
-          {errorMsg && (
-            <div className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-              <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
           {/* Verify Button */}
           <Button
             type="submit"
-            disabled={loading || otpDigits.join("").length !== 6 || secondsRemaining <= 0}
+            disabled={loading || resending || otpDigits.join("").length !== 6 || secondsRemaining <= 0}
             className="w-full bg-red-600 hover:bg-red-700 text-white font-semibold py-2.5 rounded-xl transition-all shadow-sm"
           >
             {loading ? "Verifying Passcode..." : "Verify & Trust Device"}

@@ -7,11 +7,13 @@ import {
   endParty,
   removeParticipant,
   getPartyMessages,
+  getIceServers,
 } from "../controllers/watchParty.js";
-import { verifyAuth } from "../middleware/auth.js";
+import { verifyAuth, optionalAuth } from "../middleware/auth.js";
 
 const router = express.Router();
 
+router.get("/ice-servers", optionalAuth, getIceServers);
 router.post("/create", verifyAuth, createParty);
 router.post("/join", verifyAuth, joinParty);
 router.get("/:partyId", verifyAuth, getParty);

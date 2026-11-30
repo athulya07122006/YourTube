@@ -210,21 +210,23 @@ async function runIncognitoJoinVerification() {
     assert.strictEqual(receivedPlay.currentTime, 25.4);
     console.log("   ✅ Real-time Play Sync: Account A play (t=25.4s) received by Account B in Incognito.");
 
-    // Account B pauses video at t=42.1s -> Account A receives real-time pause event
+    // Verify non-host Account B pause attempt is strictly rejected by host-only security rule
+    const nonHostErrorPromise = new Promise((resolve) => {
+      socketB.once("party:error", (err) => resolve(err));
+    });
+    socketB.emit("party:pause", { partyId, currentTime: 42.1 });
+    const nonHostErr = await nonHostErrorPromise;
+    assert.strictEqual(nonHostErr.message, "Only the host can control playback synchronization.");
+    console.log("   ✅ Security verified: Incognito participant pause attempt strictly rejected with party:error.");
+
+    // Verify Host Account A pause signal propagates to Account B in Incognito
     const pauseSyncPromise = new Promise((resolve) => {
-      socketA.on("party:pause", (data) => {
-        resolve(data);
-      });
+      socketB.once("party:pause", (data) => resolve(data));
     });
-
-    socketB.emit("party:pause", {
-      partyId,
-      currentTime: 42.1,
-    });
-
+    socketA.emit("party:pause", { partyId, currentTime: 42.1 });
     const receivedPause = await pauseSyncPromise;
     assert.strictEqual(receivedPause.currentTime, 42.1);
-    console.log("   ✅ Real-time Pause Sync: Account B pause (t=42.1s) received by Account A in Normal window.");
+    console.log("   ✅ Real-time Pause Sync: Host pause signal received by Account B in Incognito (t=42.1s).");
 
     console.log("\n==================================================================");
     console.log("   🎉 ALL SAME-LAPTOP INCOGNITO JOIN & SYNC TESTS PASSED 100%!   ");

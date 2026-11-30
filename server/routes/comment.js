@@ -1,4 +1,5 @@
 import express from "express";
+import rateLimit from "express-rate-limit";
 import {
   deletecomment,
   getallcomment,
@@ -17,6 +18,22 @@ import { optionalAuth, verifyAuth, requireModerator } from "../middleware/auth.j
 
 const routes = express.Router();
 
+const translateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: { message: "Too many translation requests. Please wait a moment." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+const reportLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { message: "Too many comment reports submitted. Please wait before reporting again." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // --- Creator Moderation Routes (for video owners) ---
 routes.get("/creator/reported-comments", verifyAuth, getCreatorReportedComments);
 routes.post("/creator/reports/:reportId/action", verifyAuth, handleCreatorReportAction);
@@ -27,11 +44,11 @@ routes.get("/moderation/logs", verifyAuth, requireModerator, getModerationLogs);
 routes.patch("/moderation/:id", verifyAuth, requireModerator, reviewModerationDecision);
 
 // --- Comment Translation ---
-routes.post("/:id/translate", optionalAuth, translatecomment);
+routes.post("/:id/translate", translateLimiter, optionalAuth, translatecomment);
 
 // --- Comment Reactions (Like / Dislike) & Reporting ---
 routes.post("/:id/react", verifyAuth, reactToComment);
-routes.post("/:id/report", verifyAuth, reportComment);
+routes.post("/:id/report", reportLimiter, verifyAuth, reportComment);
 
 // --- Standard Comment CRUD Routes ---
 routes.get("/:videoid", optionalAuth, getallcomment);

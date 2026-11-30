@@ -6,6 +6,7 @@ import video from "../Modals/video.js";
 import WatchTime from "../Modals/watchTime.js";
 import { validateVideoSignature } from "../filehelper/videoSignature.js";
 import { PLANS, getEffectivePlan } from "../config/plans.js";
+import { uploadVideoFile, streamVideo } from "../services/storageService.js";
 
 /**
  * Optionally remux MP4 videos with moov atom at beginning (faststart)
@@ -70,32 +71,36 @@ export const uploadvideo = async (req, res) => {
     return res.status(400).json({ message: "Video title is required." });
   }
 
-  // Derive uploader from verified auth token when available
-  const uploaderId = req.user ? req.user._id : req.body.uploader;
-  if (!uploaderId || !mongoose.Types.ObjectId.isValid(uploaderId)) {
+  // Derive uploader strictly from verified auth token - NEVER trust client request body
+  if (!req.user || !req.user._id) {
     try {
       fs.unlinkSync(req.file.path);
     } catch {}
-    return res.status(400).json({ message: "Valid uploader ID is required." });
+    return res.status(401).json({ message: "Authentication required to upload videos." });
   }
+
+  const uploaderId = req.user._id;
 
   const channelName = (req.user && req.user.channelname) || videochanel || "My Channel";
   const isPremium = req.body.isPremium === "true" || req.body.isPremium === true;
 
-  // Normalize path with forward slashes for cross-platform web URL compatibility
-  // In server/index.js, /uploads serves express.static(UPLOAD_DIR).
-  // Store relative path "uploads/<filename>" or normalized path.
   const filename = path.basename(req.file.path);
-  const normalizedFilePath = `uploads/${filename}`;
 
   try {
-    const fileStats = fs.statSync(req.file.path);
+    const storageResult = await uploadVideoFile({
+      localFilePath: req.file.path,
+      filename,
+      mimetype: signatureCheck.mimetype || req.file.mimetype || "video/mp4",
+    });
+
     const newVideo = new video({
       videotitle: videotitle.trim(),
-      filename: filename,
-      filepath: normalizedFilePath,
+      filename: storageResult.filename,
+      filepath: storageResult.filepath,
+      storageType: storageResult.storageType,
+      storageKey: storageResult.storageKey,
       filetype: signatureCheck.mimetype || req.file.mimetype || "video/mp4",
-      filesize: `${(fileStats.size / (1024 * 1024)).toFixed(2)}MB`,
+      filesize: `${(storageResult.sizeBytes / (1024 * 1024)).toFixed(2)}MB`,
       videochanel: channelName,
       uploader: uploaderId,
       isPremium,
@@ -109,7 +114,9 @@ export const uploadvideo = async (req, res) => {
   } catch (error) {
     console.error("Video upload error:", error);
     try {
-      fs.unlinkSync(req.file.path);
+      if (fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
     } catch {}
     return res.status(500).json({ message: "Something went wrong during video upload." });
   }
@@ -278,5 +285,49 @@ export const recordWatchHeartbeat = async (req, res) => {
   } catch (error) {
     console.error("recordWatchHeartbeat error:", error);
     return res.status(500).json({ message: "Error recording watch heartbeat." });
+  }
+};
+
+/**
+ * Stream a video by its ID with HTTP 206 Partial Content support (R2 or Local)
+ */
+export const streamVideoById = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ message: "Invalid video ID." });
+    }
+
+    const videoRecord = await video.findById(id);
+    if (!videoRecord) {
+      return res.status(404).json({ message: "Video not found." });
+    }
+
+    return await streamVideo(req, res, videoRecord);
+  } catch (error) {
+    console.error("streamVideoById error:", error);
+    if (!res.headersSent) {
+      return res.status(500).json({ message: "Error streaming video." });
+    }
+  }
+};
+
+/**
+ * Stream a video by storage key (for direct R2 key streaming)
+ */
+export const streamVideoByKey = async (req, res) => {
+  try {
+    const key = decodeURIComponent(req.params.key);
+    return await streamVideo(req, res, {
+      storageType: "r2",
+      storageKey: key,
+      filepath: `r2://${key}`,
+      filetype: "video/mp4",
+    });
+  } catch (error) {
+    console.error("streamVideoByKey error:", error);
+    if (!res.headersSent) {
+      return res.status(500).json({ message: "Error streaming video by key." });
+    }
   }
 };

@@ -249,21 +249,23 @@ async function runMultiUserIsolationTests() {
     assert.strictEqual(receivedPlay.currentTime, 14.5);
     console.log("   ✅ Real-time Playback Sync Verified: Laptop play signal received on PC (t=14.5s).");
 
-    // Verify User B pause signal propagates to User A
+    // Verify non-host User B pause is rejected by host-only security rule
+    const nonHostErrorPromise = new Promise((resolve) => {
+      socketB.once("party:error", (err) => resolve(err));
+    });
+    socketB.emit("party:pause", { partyId, currentTime: 28.0 });
+    const nonHostErr = await nonHostErrorPromise;
+    assert.strictEqual(nonHostErr.message, "Only the host can control playback synchronization.");
+    console.log("   ✅ Security verified: Non-host pause attempt strictly rejected with party:error.");
+
+    // Verify Host User A pause signal propagates to User B
     const pauseSyncPromise = new Promise((resolve) => {
-      socketA.on("party:pause", (data) => {
-        resolve(data);
-      });
+      socketB.once("party:pause", (data) => resolve(data));
     });
-
-    socketB.emit("party:pause", {
-      partyId,
-      currentTime: 28.0,
-    });
-
+    socketA.emit("party:pause", { partyId, currentTime: 28.0 });
     const receivedPause = await pauseSyncPromise;
     assert.strictEqual(receivedPause.currentTime, 28.0);
-    console.log("   ✅ Real-time Playback Sync Verified: PC pause signal received on Laptop (t=28.0s).");
+    console.log("   ✅ Real-time Playback Sync Verified: Host pause signal received on PC (t=28.0s).");
 
     // 6. Test WebRTC Signaling Exchange Between Laptop & PC
     console.log("\n👉 [6/6] Testing WebRTC Signaling Relay (Offer/Answer/Candidate) Across Devices...");

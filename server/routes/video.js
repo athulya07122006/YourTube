@@ -6,6 +6,8 @@ import {
   searchvideo,
   uploadvideo,
   recordWatchHeartbeat,
+  streamVideoById,
+  streamVideoByKey,
 } from "../controllers/video.js";
 import {
   getAdDecision,
@@ -20,10 +22,12 @@ routes.get("/getall", getallvideo);
 routes.get("/search", searchvideo);
 routes.get("/channel/:channelId", getchannelvideos);
 routes.get("/get/:id", getvideobyid);
+routes.get("/stream/:id", streamVideoById);
+routes.get("/stream-key/:key", streamVideoByKey);
 routes.get("/:id/ad-decision", optionalAuth, getAdDecision);
 routes.get("/:id/ad-eligibility", optionalAuth, getAdDecision);
 routes.post("/:id/ad-impression", optionalAuth, recordAdImpression);
-routes.post("/upload", optionalAuth, upload.single("file"), uploadvideo);
+routes.post("/upload", verifyAuth, upload.single("file"), uploadvideo);
 routes.post("/:id/watch-heartbeat", optionalAuth, recordWatchHeartbeat);
 
 export default routes;

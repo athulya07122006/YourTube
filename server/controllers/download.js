@@ -7,16 +7,27 @@ import Download from "../Modals/download.js";
 import DownloadQuota from "../Modals/downloadQuota.js";
 import User from "../Modals/Auth.js";
 import { validateVideoSignature } from "../filehelper/videoSignature.js";
+import { streamDownload, isR2Configured } from "../services/storageService.js";
 import {
   DOWNLOAD_LIMITS,
   getEffectivePlan,
   getPlanLimit,
+  getIstDateString,
+  getNextIstMidnight,
   getUtcDateString,
   getNextUtcMidnight,
 } from "../config/plans.js";
 
-const getDownloadTokenSecret = () =>
-  process.env.DOWNLOAD_TOKEN_SECRET || "yourtube-download-secret-key-12345";
+const getDownloadTokenSecret = () => {
+  const secret = process.env.DOWNLOAD_TOKEN_SECRET || process.env.JWT_SECRET;
+  if (!secret) {
+    if (process.env.NODE_ENV === "production") {
+      throw new Error("DOWNLOAD_TOKEN_SECRET must be defined in production environment.");
+    }
+    return "dev-download-token-secret-fallback";
+  }
+  return secret;
+};
 
 /**
  * GET /download/status
@@ -30,7 +41,7 @@ export const getDownloadStatus = async (req, res) => {
 
     const effectivePlan = getEffectivePlan(req.user);
     const dailyLimit = getPlanLimit(effectivePlan);
-    const todayDate = getUtcDateString();
+    const todayDate = getIstDateString();
 
     const quota = await DownloadQuota.findOne({
       user: req.user._id,
@@ -39,7 +50,7 @@ export const getDownloadStatus = async (req, res) => {
 
     const usedToday = quota ? quota.count : 0;
     const remainingToday = Math.max(0, dailyLimit - usedToday);
-    const resetsAt = getNextUtcMidnight().toISOString();
+    const resetsAt = getNextIstMidnight().toISOString();
 
     return res.status(200).json({
       plan: effectivePlan,
@@ -77,8 +88,17 @@ export const requestDownloadToken = async (req, res) => {
     }
 
     const effectivePlan = getEffectivePlan(req.user);
+
+    // Prevent downloading premium-only videos without required subscription
+    if (video.isPremium && effectivePlan === "free") {
+      return res.status(403).json({
+        message: "A paid subscription plan (Bronze, Silver, or Gold) is required to download premium videos.",
+        upgradeRequired: true,
+      });
+    }
+
     const limit = getPlanLimit(effectivePlan);
-    const todayDate = getUtcDateString();
+    const todayDate = getIstDateString();
 
     // 2. Atomic quota management to prevent concurrency race conditions:
     // Ensure document exists for (user, today)
@@ -123,7 +143,7 @@ export const requestDownloadToken = async (req, res) => {
         dailyLimit: limit,
         usedToday,
         remainingToday: 0,
-        resetsAt: getNextUtcMidnight().toISOString(),
+        resetsAt: getNextIstMidnight().toISOString(),
         upgradeRequired: true,
       });
     }
@@ -131,7 +151,7 @@ export const requestDownloadToken = async (req, res) => {
     // NOTE: Re-downloading the same video still counts towards the daily quota limit per business rules.
 
     // 3. Persist download history record
-    await Download.create({
+    const downloadRecord = await Download.create({
       user: req.user._id,
       video: video._id,
       videoTitle: video.videotitle,
@@ -140,16 +160,19 @@ export const requestDownloadToken = async (req, res) => {
       planAtDownload: effectivePlan,
       downloadedAt: new Date(),
       downloadDate: todayDate,
+      tokenConsumed: false,
     });
 
     // 4. Increment cumulative download count on video
     await Video.findByIdAndUpdate(video._id, { $inc: { downloadCount: 1 } });
 
     // 5. Generate short-lived signed JWT download token (60 seconds expiry)
+    // Cryptographically bound to user ID, video ID, and download record ID
     const token = jwt.sign(
       {
         userId: req.user._id.toString(),
         videoId: video._id.toString(),
+        downloadId: downloadRecord._id.toString(),
         purpose: "video-download",
       },
       getDownloadTokenSecret(),
@@ -205,9 +228,42 @@ export const streamDownloadFile = async (req, res) => {
       return res.status(400).json({ message: "Invalid download token parameters." });
     }
 
+    // Single-use token enforcement: atomically consume token on the specific download record
+    if (decoded.downloadId) {
+      const downloadRecord = await Download.findOneAndUpdate(
+        {
+          _id: decoded.downloadId,
+          user: decoded.userId,
+          tokenConsumed: false,
+        },
+        {
+          $set: { tokenConsumed: true, consumedAt: new Date() },
+        }
+      );
+
+      if (!downloadRecord) {
+        return res.status(403).json({
+          message: "Download token has already been used or is invalid. Please request a new download.",
+        });
+      }
+    }
+
     const video = await Video.findById(decoded.videoId);
     if (!video) {
       return res.status(404).json({ message: "Video not found." });
+    }
+
+    const sanitizedTitle = (video.videotitle || "video")
+      .replace(/[^a-zA-Z0-9_\-\. ]/g, "_")
+      .trim()
+      .slice(0, 80);
+    const ext = path.extname(video.filename) || path.extname(video.filepath || "") || ".mp4";
+    const downloadFilename = `${sanitizedTitle}${ext}`;
+
+    // Cloudflare R2 download support
+    const isR2 = video.filepath?.startsWith("r2://") || video.storageType === "r2";
+    if (isR2 && isR2Configured()) {
+      return await streamDownload(req, res, video, downloadFilename);
     }
 
     // Locate video file on disk
@@ -226,6 +282,8 @@ export const streamDownloadFile = async (req, res) => {
         filePath = fallbackUploads1;
       } else if (fs.existsSync(fallbackUploads2)) {
         filePath = fallbackUploads2;
+      } else if (isR2Configured()) {
+        return await streamDownload(req, res, video, downloadFilename);
       } else {
         return res.status(404).json({ message: "Video file not found on disk." });
       }
@@ -240,13 +298,6 @@ export const streamDownloadFile = async (req, res) => {
     if (!signatureCheck.valid) {
       return res.status(422).json({ message: "Video file is invalid or corrupted." });
     }
-
-    const sanitizedTitle = (video.videotitle || "video")
-      .replace(/[^a-zA-Z0-9_\-\. ]/g, "_")
-      .trim()
-      .slice(0, 80);
-    const ext = path.extname(video.filename) || path.extname(filePath) || ".mp4";
-    const downloadFilename = `${sanitizedTitle}${ext}`;
 
     res.setHeader("Content-Disposition", `attachment; filename="${downloadFilename}"`);
     res.setHeader("Content-Type", signatureCheck.mimetype || video.filetype || "video/mp4");
@@ -292,7 +343,7 @@ export const getMyDownloads = async (req, res) => {
 
     const effectivePlan = getEffectivePlan(req.user);
     const dailyLimit = getPlanLimit(effectivePlan);
-    const todayDate = getUtcDateString();
+    const todayDate = getIstDateString();
     const quota = await DownloadQuota.findOne({
       user: req.user._id,
       date: todayDate,
@@ -311,7 +362,7 @@ export const getMyDownloads = async (req, res) => {
         dailyLimit,
         usedToday,
         remainingToday,
-        resetsAt: getNextUtcMidnight().toISOString(),
+        resetsAt: getNextIstMidnight().toISOString(),
       },
     });
   } catch (error) {

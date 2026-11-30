@@ -12,12 +12,11 @@ const axiosInstance = axios.create({
 axiosInstance.interceptors.request.use(
   async (config) => {
     try {
-      // Dynamic LAN resolution if accessing from another device on the network
+      // Dynamic LAN resolution only if accessing from a local private network
       if (
         typeof window !== "undefined" &&
         window.location.hostname &&
-        window.location.hostname !== "localhost" &&
-        window.location.hostname !== "127.0.0.1"
+        /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.hostname)
       ) {
         if (!config.baseURL || config.baseURL.includes("localhost")) {
           config.baseURL = `${window.location.protocol}//${window.location.hostname}:5000`;

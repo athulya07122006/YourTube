@@ -1,4 +1,4 @@
-import { Bell, Menu, Mic, Search, User, VideoIcon } from "lucide-react";
+import { ArrowLeft, Bell, Menu, Mic, Search, User, VideoIcon, X } from "lucide-react";
 import React, { useState } from "react";
 import { Button } from "./ui/button";
 import Link from "next/link";
@@ -14,48 +14,109 @@ import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import Channeldialogue from "./channeldialogue";
 import { useRouter } from "next/router";
 import { useUser } from "@/lib/AuthContext";
+import { useSidebar } from "@/lib/SidebarContext";
 
 const Header = () => {
   const { user, logout, handlegooglesignin } = useUser();
-  // const user: any = {
-  //   id: "1",
-  //   name: "John Doe",
-  //   email: "john@example.com",
-  //   image: "https://github.com/shadcn.png?height=32&width=32",
-  // };
+  const { toggleDrawer } = useSidebar();
   const [searchQuery, setSearchQuery] = useState("");
+  const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
   const [isdialogeopen, setisdialogeopen] = useState(false);
   const router = useRouter();
+
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
     if (searchQuery.trim()) {
       router.push(`/search?q=${encodeURIComponent(searchQuery.trim())}`);
+      setIsMobileSearchOpen(false);
     }
   };
+
   const handleKeypress = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
       handleSearch(e as any);
     }
   };
+
+  // Full-width Expandable Mobile Search Interface
+  if (isMobileSearchOpen) {
+    return (
+      <header className="flex items-center gap-2 px-3 py-2 bg-background border-b border-border text-foreground z-40 sticky top-0">
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setIsMobileSearchOpen(false)}
+          aria-label="Close search"
+          className="flex-shrink-0"
+        >
+          <ArrowLeft className="w-5 h-5" />
+        </Button>
+        <form
+          onSubmit={handleSearch}
+          className="flex items-center gap-1.5 flex-1 min-w-0"
+        >
+          <div className="relative flex-1 flex items-center">
+            <Input
+              type="search"
+              placeholder="Search YourTube"
+              value={searchQuery}
+              autoFocus
+              onKeyPress={handleKeypress}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="rounded-full pr-8 focus-visible:ring-1 focus-visible:ring-red-500 text-sm h-9 w-full"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                className="absolute right-2.5 text-muted-foreground hover:text-foreground p-0.5"
+                aria-label="Clear search"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </div>
+          <Button
+            type="submit"
+            size="icon"
+            variant="ghost"
+            className="rounded-full flex-shrink-0 text-red-600 hover:text-red-700"
+            aria-label="Submit search"
+          >
+            <Search className="w-5 h-5" />
+          </Button>
+        </form>
+      </header>
+    );
+  }
+
   return (
-    <header className="flex items-center justify-between px-4 py-2 bg-background border-b border-border text-foreground">
-      <div className="flex items-center gap-4">
-        <Button variant="ghost" size="icon">
+    <header className="flex items-center justify-between px-3 sm:px-4 py-2 bg-background border-b border-border text-foreground sticky top-0 z-40">
+      <div className="flex items-center gap-2 sm:gap-4 flex-shrink-0">
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={toggleDrawer}
+          aria-label="Toggle navigation menu"
+          className="rounded-full"
+        >
           <Menu className="w-6 h-6" />
         </Button>
         <Link href="/" className="flex items-center gap-1">
           <div className="bg-red-600 p-1 rounded">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="white">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="white">
               <path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z" />
             </svg>
           </div>
-          <span className="text-xl font-medium">YourTube</span>
-          <span className="text-xs text-gray-400 ml-1">IN</span>
+          <span className="text-lg sm:text-xl font-medium tracking-tight">YourTube</span>
+          <span className="text-[10px] text-gray-400 font-semibold ml-0.5">IN</span>
         </Link>
       </div>
+
+      {/* Desktop Search Form */}
       <form
         onSubmit={handleSearch}
-        className="flex items-center gap-2 flex-1 max-w-2xl mx-4"
+        className="hidden md:flex items-center gap-2 flex-1 max-w-2xl mx-4"
       >
         <div className="flex flex-1">
           <Input
@@ -68,7 +129,7 @@ const Header = () => {
           />
           <Button
             type="submit"
-            className="rounded-r-full px-6 bg-gray-50 hover:bg-gray-100 text-gray-600 border border-l-0"
+            className="rounded-r-full px-6 bg-muted hover:bg-muted/80 text-foreground border border-l-0"
           >
             <Search className="w-5 h-5" />
           </Button>
@@ -77,7 +138,20 @@ const Header = () => {
           <Mic className="w-5 h-5" />
         </Button>
       </form>
-      <div className="flex items-center gap-2">
+
+      {/* Right Controls */}
+      <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
+        {/* Mobile Search Button */}
+        <Button
+          variant="ghost"
+          size="icon"
+          onClick={() => setIsMobileSearchOpen(true)}
+          className="md:hidden rounded-full text-foreground"
+          aria-label="Open search"
+        >
+          <Search className="w-5 h-5" />
+        </Button>
+
         {user ? (
           <>
             <Link
@@ -94,11 +168,11 @@ const Header = () => {
             >
               {user.effectivePlan || user.plan || "FREE"}
             </Link>
-            <Button variant="ghost" size="icon">
-              <VideoIcon className="w-6 h-6" />
+            <Button variant="ghost" size="icon" className="hidden sm:inline-flex rounded-full">
+              <VideoIcon className="w-5 h-5" />
             </Button>
-            <Button variant="ghost" size="icon">
-              <Bell className="w-6 h-6" />
+            <Button variant="ghost" size="icon" className="hidden sm:inline-flex rounded-full">
+              <Bell className="w-5 h-5" />
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -163,16 +237,15 @@ const Header = () => {
             </DropdownMenu>
           </>
         ) : (
-          <>
-            <Button
-              className="flex items-center gap-2"
-              onClick={handlegooglesignin}
-            >
-              <User className="w-4 h-4" />
-              Sign in
-            </Button>
-          </>
-        )}{" "}
+          <Button
+            size="sm"
+            className="flex items-center gap-1.5 rounded-full px-3 text-xs sm:text-sm font-medium"
+            onClick={handlegooglesignin}
+          >
+            <User className="w-4 h-4" />
+            <span>Sign in</span>
+          </Button>
+        )}
       </div>
       <Channeldialogue
         isopen={isdialogeopen}

@@ -58,6 +58,14 @@ const videochema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    storageType: {
+      type: String,
+      enum: ["local", "r2", "s3"],
+      default: "local",
+    },
+    storageKey: {
+      type: String,
+    },
   },
   {
     timestamps: true,

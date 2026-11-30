@@ -43,8 +43,8 @@ export const getApproximateLocation = (req) => {
   if (testCity || testState) {
     return {
       ip: testIp || "127.0.0.1",
-      city: testCity || "Kochi",
-      state: testState || "Kerala",
+      city: testCity || "Unknown",
+      state: testState || "Unknown",
       country: testCountry || "India",
     };
   }
@@ -55,12 +55,38 @@ export const getApproximateLocation = (req) => {
     ? forwarded.split(",")[0].trim()
     : req.headers["x-real-ip"] || req.socket?.remoteAddress || "127.0.0.1";
 
-  // Approximate city & state mappings for local/fallback addresses
+  // Check CDN / reverse-proxy geolocation headers if available
+  const headerCity =
+    req.headers["x-vercel-ip-city"] ||
+    req.headers["cf-ipcity"] ||
+    req.headers["x-appengine-city"] ||
+    req.headers["x-client-city"];
+  const headerRegion =
+    req.headers["x-vercel-ip-country-region"] ||
+    req.headers["cf-region"] ||
+    req.headers["x-appengine-region"] ||
+    req.headers["x-client-region"];
+  const headerCountry =
+    req.headers["x-vercel-ip-country"] ||
+    req.headers["cf-ipcountry"] ||
+    req.headers["x-appengine-country"] ||
+    req.headers["x-client-country"];
+
+  if (headerCity || headerRegion) {
+    return {
+      ip,
+      city: headerCity ? String(headerCity).trim() : "Unknown",
+      state: headerRegion ? String(headerRegion).trim() : "Unknown",
+      country: headerCountry ? String(headerCountry).trim() : "India",
+    };
+  }
+
+  // Legitimate location fallback: if precise location is unavailable, mark as Unknown
   return {
     ip,
-    city: "Kochi",
-    state: "Kerala",
-    country: "India",
+    city: "Unknown",
+    state: "Unknown",
+    country: "Unknown",
   };
 };
 

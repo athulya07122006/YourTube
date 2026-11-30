@@ -886,10 +886,18 @@ export const handleCreatorReportAction = async (req, res) => {
       report.actionNote = reason || "Dismissed by video owner";
       await report.save();
 
-      // Decrement report count on comment
-      await Comment.findByIdAndUpdate(report.commentId, {
-        $inc: { reportsCount: -1 },
-      });
+      // Decrement report count on comment and restore visible status if no longer above threshold
+      const commentDoc = await Comment.findById(report.commentId);
+      if (commentDoc) {
+        commentDoc.reportsCount = Math.max(0, (commentDoc.reportsCount || 1) - 1);
+        if (commentDoc.moderationStatus === "flagged" && commentDoc.reportsCount < 2) {
+          commentDoc.moderationStatus = "visible";
+          commentDoc.moderationFlags = (commentDoc.moderationFlags || []).filter(
+            (f) => f !== "reported_by_users"
+          );
+        }
+        await commentDoc.save();
+      }
 
       // Audit log entry
       await ModerationLog.create({

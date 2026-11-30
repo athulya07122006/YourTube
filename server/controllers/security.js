@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import mongoose from "mongoose";
 import TrustedDevice from "../Modals/TrustedDevice.js";
 import LoginHistory from "../Modals/LoginHistory.js";
@@ -106,10 +107,20 @@ export const checkLoginSecurity = async (req, res) => {
       reason: assessment.reason,
     });
 
+    const isTestMode = process.env.NODE_ENV === "test";
+
     return res.status(200).json({
       status: "otp_required",
       reason: assessment.reason,
       challengeId: otpResult.challengeId,
+      otpChallenge: {
+        challengeId: otpResult.challengeId,
+        deliveryMethod: otpResult.deliveryMethod,
+        maskedDestination: otpResult.maskedDestination,
+        expiresAt: otpResult.expiresAt,
+        cooldownSeconds: otpResult.cooldownSeconds,
+        ...(isTestMode && otpResult._testOtp ? { _testOtp: otpResult._testOtp } : {}),
+      },
       deliveryMethod: otpResult.deliveryMethod,
       maskedDestination: otpResult.maskedDestination,
       expiresAt: otpResult.expiresAt,
@@ -117,11 +128,11 @@ export const checkLoginSecurity = async (req, res) => {
       emailSent: otpResult.emailSent,
       deviceId: assessment.deviceId,
       deviceMetadata: assessment.deviceMetadata,
-      ...(otpResult._testOtp ? { _testOtp: otpResult._testOtp } : {}),
+      ...(isTestMode && otpResult._testOtp ? { _testOtp: otpResult._testOtp } : {}),
     });
   } catch (error) {
     console.error("checkLoginSecurity error:", error);
-    return res.status(500).json({ message: "Error evaluating login security." });
+    return res.status(500).json({ message: "Unable to send the OTP right now. Please try again later." });
   }
 };
 
@@ -133,7 +144,7 @@ export const sendOtp = async (req, res) => {
   try {
     const { challengeId } = req.body || {};
     if (!challengeId) {
-      return res.status(400).json({ message: "challengeId is required." });
+      return res.status(400).json({ message: "Your OTP has expired. Please request a new one." });
     }
 
     // Determine user: either req.user from verifyAuth or challenge lookup
@@ -141,13 +152,18 @@ export const sendOtp = async (req, res) => {
     if (!targetUser) {
       const challenge = await OTPChallenge.findOne({ challengeId }).populate("user");
       if (!challenge || !challenge.user) {
-        return res.status(404).json({ message: "Invalid or expired challenge." });
+        return res.status(404).json({ message: "Your OTP has expired. Please request a new one." });
       }
       targetUser = challenge.user;
     }
 
     const resendResult = await resendOTP(challengeId, targetUser);
     if (!resendResult.success) {
+      if (resendResult.deliveryFailed) {
+        return res.status(503).json({
+          message: "Unable to send the OTP right now. Please try again later.",
+        });
+      }
       return res.status(resendResult.cooldownActive ? 429 : 400).json({
         message: resendResult.error,
         cooldownActive: resendResult.cooldownActive,
@@ -155,14 +171,18 @@ export const sendOtp = async (req, res) => {
       });
     }
 
+    const isTestMode = process.env.NODE_ENV === "test";
+    const { _testOtp, ...cleanResult } = resendResult;
+
     return res.status(200).json({
       success: true,
       message: `Verification code resent to ${resendResult.maskedDestination}.`,
-      ...resendResult,
+      ...cleanResult,
+      ...(isTestMode && _testOtp ? { _testOtp } : {}),
     });
   } catch (error) {
     console.error("sendOtp error:", error);
-    return res.status(500).json({ message: "Failed to resend verification code." });
+    return res.status(500).json({ message: "Unable to send the OTP right now. Please try again later." });
   }
 };
 
@@ -173,21 +193,22 @@ export const sendOtp = async (req, res) => {
  */
 export const verifyOtp = async (req, res) => {
   try {
-    const { challengeId, otp } = req.body || {};
-    if (!challengeId || !otp) {
-      return res.status(400).json({ message: "challengeId and otp are required." });
+    const challengeId = req.body?.challengeId;
+    const otp = req.body?.otp || req.body?.submittedOtp;
+    if (!challengeId || !otp || String(otp).trim().length === 0) {
+      return res.status(400).json({ message: "Please enter the OTP." });
     }
 
     let targetUser = req.user;
     let challenge = await OTPChallenge.findOne({ challengeId });
     if (!challenge) {
-      return res.status(404).json({ message: "Security challenge not found." });
+      return res.status(404).json({ message: "Your OTP has expired. Please request a new one." });
     }
 
     if (!targetUser) {
       targetUser = await User.findById(challenge.user);
       if (!targetUser) {
-        return res.status(404).json({ message: "Associated user not found." });
+        return res.status(404).json({ message: "Your OTP has expired. Please request a new one." });
       }
     } else if (challenge.user.toString() !== targetUser._id.toString()) {
       return res.status(403).json({ message: "Forbidden: Challenge belongs to another user." });
@@ -213,7 +234,13 @@ export const verifyOtp = async (req, res) => {
         reason: verificationResult.error,
       });
 
-      return res.status(400).json({
+      const statusCode = verificationResult.isBlocked
+        ? 429
+        : verificationResult.isExpired
+        ? 410
+        : 400;
+
+      return res.status(statusCode).json({
         success: false,
         message: verificationResult.error,
         remainingAttempts: verificationResult.remainingAttempts,
@@ -224,7 +251,8 @@ export const verifyOtp = async (req, res) => {
 
     // OTP verified successfully!
     const meta = verificationResult.deviceMetadata || challenge.deviceMetadata || {};
-    const hashedDeviceId = meta.hashedDeviceId || hashDeviceId(meta.deviceId);
+    const effectiveDeviceId = meta.deviceId || crypto.randomUUID();
+    const hashedDeviceId = meta.hashedDeviceId || hashDeviceId(effectiveDeviceId);
 
     // Add or update TrustedDevice for this user
     let trustedDevice = await TrustedDevice.findOne({
@@ -301,7 +329,7 @@ export const verifyOtp = async (req, res) => {
     });
   } catch (error) {
     console.error("verifyOtp error:", error);
-    return res.status(500).json({ message: "Error verifying one-time password." });
+    return res.status(500).json({ message: "Something went wrong. Please check your connection and try again." });
   }
 };
 

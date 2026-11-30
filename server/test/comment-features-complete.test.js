@@ -336,7 +336,7 @@ async function runCompleteCommentSystemTests() {
     const dupReport = await request(app)
       .post(`/comment/${targetForReportingId}/report`)
       .set("Authorization", "Bearer test-token-bob@example.com")
-      .send({ reason: "inappropriate_content" });
+      .send({ reason: "spam_misleading" });
     assert.strictEqual(dupReport.status, 400);
     assert(dupReport.body.message.includes("already reported"));
     console.log("   ✅ 5b. Duplicate report from same user rejected.");
@@ -346,7 +346,7 @@ async function runCompleteCommentSystemTests() {
       .post(`/comment/${targetForReportingId}/report`)
       .set("Authorization", "Bearer test-token-alice@example.com")
       .send({
-        reason: "inappropriate_content",
+        reason: "spam_misleading",
         details: "Violates community norms",
       });
     assert.strictEqual(report2.status, 200);

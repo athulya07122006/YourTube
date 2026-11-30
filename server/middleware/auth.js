@@ -1,5 +1,7 @@
 import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
+import OTPChallenge from "../Modals/OTPChallenge.js";
+import { hashDeviceId } from "../services/securityService.js";
 
 const isUserConfiguredAsModerator = (email) => {
   if (!email) return false;
@@ -8,6 +10,27 @@ const isUserConfiguredAsModerator = (email) => {
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
   return modEmails.includes(email.toLowerCase());
+};
+
+const checkUnverifiedSessionChallenge = async (req, user) => {
+  const url = req.originalUrl || req.url || "";
+  // Exclude routes specifically designed for checking and completing login security / OTP
+  if (url.includes("/login-security") || url.includes("/otp/")) {
+    return null;
+  }
+
+  const deviceId = req.headers["x-device-id"] || req.cookies?.yourtube_device_id;
+  if (deviceId && user) {
+    const hashedDeviceId = hashDeviceId(deviceId);
+    const activeChallenge = await OTPChallenge.findOne({
+      user: user._id,
+      "deviceMetadata.hashedDeviceId": hashedDeviceId,
+      isUsed: false,
+      expiresAt: { $gt: new Date() },
+    });
+    return activeChallenge;
+  }
+  return null;
 };
 
 /**
@@ -45,6 +68,16 @@ export const verifyAuth = async (req, res, next) => {
       }
       req.user = user;
       req.firebaseUser = { uid: "test-uid-" + email, email };
+
+      const pendingChallenge = await checkUnverifiedSessionChallenge(req, user);
+      if (pendingChallenge) {
+        return res.status(403).json({
+          message: "Device verification required. Please complete OTP verification to access protected resources.",
+          requiresOtp: true,
+          challengeId: pendingChallenge.challengeId,
+        });
+      }
+
       return next();
     }
 
@@ -101,6 +134,16 @@ export const verifyAuth = async (req, res, next) => {
 
     req.user = user;
     req.firebaseUser = decodedToken;
+
+    const pendingChallenge = await checkUnverifiedSessionChallenge(req, user);
+    if (pendingChallenge) {
+      return res.status(403).json({
+        message: "Device verification required. Please complete OTP verification to access protected resources.",
+        requiresOtp: true,
+        challengeId: pendingChallenge.challengeId,
+      });
+    }
+
     next();
   } catch (error) {
     console.error("verifyAuth error:", error);

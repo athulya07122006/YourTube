@@ -1,12 +1,17 @@
 import "./config/env.js";
+import { validateProductionEnv } from "./config/env.js";
 import dns from "node:dns";
 import http from "node:http";
 
 dns.setServers(["8.8.8.8", "1.1.1.1"]);
 
+// Fail safely in production if critical secrets are missing
+validateProductionEnv();
+
 import express from "express";
 import cors from "cors";
 import path from "path";
+import rateLimit from "express-rate-limit";
 import connectDB from "./config/db.js";
 import userroutes from "./routes/auth.js";
 import videoroutes from "./routes/video.js";
@@ -22,22 +27,33 @@ import advertisementroutes from "./routes/advertisement.js";
 import { getPlans, handleRazorpayWebhook } from "./controllers/payment.js";
 import { checkStartupServicesConfig } from "./config/razorpay.js";
 import { initSocketServer, getIO } from "./services/socketService.js";
+import { streamVideo, isR2Configured } from "./services/storageService.js";
 
 const app = express();
 
-// Flexible CORS matching localhost and LAN network addresses
-const isAllowedOrigin = (origin) => {
-  if (!origin) return true;
+// Configurable CORS allowlist
+const configuredOrigins = (
+  process.env.CORS_ALLOWED_ORIGINS ||
+  process.env.CLIENT_URL ||
+  process.env.FRONTEND_URL ||
+  ""
+)
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+export const isAllowedOrigin = (origin) => {
+  if (!origin) return true; // Server-to-server, curl, mobile native
+  if (configuredOrigins.includes(origin)) return true;
   if (
     origin === "http://localhost:3000" ||
     origin === "http://localhost:3001" ||
     origin === "http://127.0.0.1:3000" ||
-    origin === "http://127.0.0.1:3001" ||
-    origin === process.env.FRONTEND_URL
+    origin === "http://127.0.0.1:3001"
   ) {
     return true;
   }
-  // Allow any LAN / private IP network address on typical web ports
+  // Allow LAN private IP addresses in development or local networks
   if (
     /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$/.test(
       origin
@@ -48,6 +64,36 @@ const isAllowedOrigin = (origin) => {
   return false;
 };
 
+// Security Headers Middleware
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
+
+// Native Cookie Parser (guarantees req.cookies is always an object, no undefined crashes)
+app.use((req, res, next) => {
+  req.cookies = {};
+  const cookieHeader = req.headers.cookie;
+  if (cookieHeader) {
+    cookieHeader.split(";").forEach((cookie) => {
+      const parts = cookie.split("=");
+      if (parts.length >= 2) {
+        const name = parts[0].trim();
+        const value = parts.slice(1).join("=").trim();
+        try {
+          req.cookies[name] = decodeURIComponent(value);
+        } catch {
+          req.cookies[name] = value;
+        }
+      }
+    });
+  }
+  next();
+});
+
 // Middleware
 app.use(
   cors({
@@ -55,7 +101,11 @@ app.use(
       if (isAllowedOrigin(origin)) {
         callback(null, true);
       } else {
-        callback(null, true); // Fallback: allow in development/demo
+        if (process.env.NODE_ENV === "production") {
+          callback(new Error(`CORS blocked for origin: ${origin}`));
+        } else {
+          callback(null, true); // Dev fallback
+        }
       }
     },
     credentials: true,
@@ -65,14 +115,27 @@ app.use(
       "Authorization",
       "X-Razorpay-Signature",
       "x-device-id",
+      "x-test-city",
+      "x-test-state",
+      "x-test-country",
+      "x-test-ip",
     ],
   })
 );
 
+// General Rate Limiter for Authentication & Security endpoints
+export const authRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  message: { message: "Too many authentication attempts. Please try again after 15 minutes." },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 // CRITICAL: Mount Razorpay Webhook with raw body BEFORE global express.json()
 app.post(
   "/payment/webhook",
-  express.raw({ type: "application/json" }),
+  express.raw({ type: "*/*" }),
   handleRazorpayWebhook
 );
 
@@ -80,16 +143,44 @@ app.use(express.json({ limit: "30mb" }));
 app.use(express.urlencoded({ limit: "30mb", extended: true }));
 
 // Serve video and static uploads with range-request support and CORS
+// Protects direct browser document navigation to prevent quota bypass
 const uploadsPath = path.resolve(process.env.UPLOAD_DIR || "uploads");
 app.use(
   "/uploads",
+  (req, res, next) => {
+    // If a browser tries to navigate directly to download a video file without playback intent
+    if (req.headers["sec-fetch-dest"] === "document") {
+      return res.status(403).json({
+        message: "Direct file download is prohibited. Please use the authorized video player or download button.",
+      });
+    }
+    next();
+  },
   express.static(uploadsPath, {
     setHeaders: (res) => {
       res.setHeader("Accept-Ranges", "bytes");
       res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
       res.setHeader("Access-Control-Allow-Origin", "*");
     },
-  })
+  }),
+  // Cloudflare R2 streaming fallback when file is not on local disk
+  async (req, res, next) => {
+    if (isR2Configured()) {
+      const filename = path.basename(req.path);
+      const key = `videos/${filename}`;
+      try {
+        return await streamVideo(req, res, {
+          storageType: "r2",
+          storageKey: key,
+          filepath: `r2://${key}`,
+          filename,
+        });
+      } catch (err) {
+        return next();
+      }
+    }
+    next();
+  }
 );
 
 // Health check and root route

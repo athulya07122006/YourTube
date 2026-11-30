@@ -150,25 +150,37 @@ export const isAdFreePlan = (plan) => {
   return !!PLANS[effective]?.adFree;
 };
 
+export const IST_TIMEZONE = "Asia/Kolkata";
+
 /**
- * Returns today's UTC date string in YYYY-MM-DD format.
+ * Returns today's date string in YYYY-MM-DD format explicitly in Asia/Kolkata (IST).
  */
-export const getUtcDateString = (date = new Date()) => {
-  return date.toISOString().slice(0, 10);
+export const getIstDateString = (date = new Date()) => {
+  const d = date instanceof Date ? date : new Date(date);
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: IST_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return formatter.format(d);
 };
 
 /**
- * Returns the exact Date of the start of the next UTC day (midnight 00:00:00 UTC).
+ * Returns the exact Date of the start of the next IST day (midnight 00:00:00 IST).
+ * IST is UTC+05:30. Midnight IST is 18:30:00 UTC of the previous UTC day.
  */
-export const getNextUtcMidnight = (date = new Date()) => {
-  return new Date(
-    Date.UTC(
-      date.getUTCFullYear(),
-      date.getUTCMonth(),
-      date.getUTCDate() + 1,
-      0,
-      0,
-      0
-    )
-  );
+export const getNextIstMidnight = (date = new Date()) => {
+  const d = date instanceof Date ? date : new Date(date);
+  const todayIstStr = getIstDateString(d); // "YYYY-MM-DD"
+  const [year, month, day] = todayIstStr.split("-").map(Number);
+  const todayIstMidnightUtc = new Date(Date.UTC(year, month - 1, day, 0, 0, 0) - 5.5 * 60 * 60 * 1000);
+  const nextIstMidnightUtc = new Date(todayIstMidnightUtc.getTime() + 24 * 60 * 60 * 1000);
+  return nextIstMidnightUtc;
 };
+
+/**
+ * Backward compatibility: aliased to IST reset
+ */
+export const getUtcDateString = getIstDateString;
+export const getNextUtcMidnight = getNextIstMidnight;
