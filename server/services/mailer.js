@@ -31,9 +31,35 @@ export const getSanitizedFromAddress = () => {
 };
 
 /**
- * Safe startup diagnostics: logs status of all SMTP configuration keys without printing secrets.
+ * Checks whether Resend HTTPS transactional email API key is configured.
+ */
+export const isResendConfigured = () => {
+  return Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim());
+};
+
+/**
+ * Returns a valid From address for Resend HTTPS API without exposing secrets.
+ */
+export const getResendFromAddress = () => {
+  const explicitResendFrom = process.env.RESEND_FROM ? process.env.RESEND_FROM.trim() : "";
+  if (explicitResendFrom) {
+    return explicitResendFrom;
+  }
+
+  const rawFrom = process.env.EMAIL_FROM ? process.env.EMAIL_FROM.trim() : "";
+  // Gmail addresses cannot be used as Resend From unless verified as a custom domain
+  if (rawFrom && !/@gmail\.com\b/i.test(rawFrom)) {
+    return rawFrom;
+  }
+
+  return "YourTube <onboarding@resend.dev>";
+};
+
+/**
+ * Safe startup diagnostics: logs status of email configuration keys without printing secrets.
  */
 export const logSMTPDiagnostics = () => {
+  const resendConfigured = isResendConfigured();
   const host = process.env.SMTP_HOST || "smtp.gmail.com";
   const port = process.env.SMTP_PORT || "465";
   const secure = process.env.SMTP_SECURE !== undefined ? process.env.SMTP_SECURE : (port === "465" ? "true" : "false");
@@ -43,8 +69,12 @@ export const logSMTPDiagnostics = () => {
   const from = process.env.EMAIL_FROM ? process.env.EMAIL_FROM.trim() : "";
 
   console.log("--------------------------------------------------");
-  console.log("  YOURTUBE SMTP EMAIL CONFIGURATION DIAGNOSTICS");
+  console.log("  YOURTUBE EMAIL CONFIGURATION DIAGNOSTICS");
   console.log("--------------------------------------------------");
+  console.log(`  RESEND_API_KEY: ${resendConfigured ? "[PRESENT] (Protected, HTTPS API port 443 active)" : "Not set (using SMTP / test fallback)"}`);
+  if (resendConfigured) {
+    console.log(`  RESEND_FROM:    ${getResendFromAddress()}`);
+  }
   console.log(`  SMTP_HOST:    ${host} (Detected)`);
   console.log(`  SMTP_PORT:    ${port} (Detected)`);
   console.log(`  SMTP_SECURE:  ${secure} (Detected)`);
@@ -69,6 +99,137 @@ export const isSMTPConfigured = () => {
   const user = process.env.SMTP_USER ? process.env.SMTP_USER.trim() : "";
   const pass = process.env.SMTP_PASS ? process.env.SMTP_PASS.trim() : "";
   return Boolean(user && pass);
+};
+
+/**
+ * Checks whether any real email provider (Resend HTTPS API or SMTP) is configured.
+ */
+export const isEmailConfigured = () => {
+  return isResendConfigured() || isSMTPConfigured();
+};
+
+/**
+ * Dispatches transactional email over HTTPS via Resend API (works reliably on Render Free).
+ */
+export const sendViaResend = async ({ to, subject, html, text, attachments = [] }) => {
+  const apiKey = process.env.RESEND_API_KEY ? process.env.RESEND_API_KEY.trim() : "";
+  if (!apiKey) {
+    return {
+      success: false,
+      configured: false,
+      provider: "resend",
+      error: "RESEND_API_KEY is not configured.",
+    };
+  }
+
+  const from = getResendFromAddress();
+  const payload = {
+    from,
+    to: Array.isArray(to) ? to : [to],
+    subject,
+    html,
+    ...(text ? { text } : {}),
+    ...(attachments.length > 0
+      ? {
+          attachments: attachments.map((att) => ({
+            filename: att.filename,
+            content: Buffer.isBuffer(att.content)
+              ? att.content.toString("base64")
+              : Buffer.from(att.content).toString("base64"),
+          })),
+        }
+      : {}),
+  };
+
+  try {
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data?.id) {
+      const errDetail = data?.message || data?.name || `HTTP ${response.status}`;
+      console.error(`[Mailer] ❌ Resend HTTPS API error (${response.status}): ${errDetail}`);
+      return {
+        success: false,
+        configured: true,
+        provider: "resend",
+        statusCode: response.status,
+        error: `Resend API rejected delivery: ${errDetail}`,
+      };
+    }
+
+    console.log(`[Mailer] ✅ Email accepted by Resend HTTPS API for ${to}. Message ID: ${data.id}`);
+    return {
+      success: true,
+      configured: true,
+      provider: "resend",
+      messageId: data.id,
+      providerResponse: `Resend Accepted (${data.id})`,
+    };
+  } catch (err) {
+    console.error(`[Mailer] ❌ Resend HTTPS API request failed: ${err.message}`);
+    return {
+      success: false,
+      configured: true,
+      provider: "resend",
+      error: err.message,
+    };
+  }
+};
+
+/**
+ * Unified email dispatcher: uses Resend HTTPS API when RESEND_API_KEY is set,
+ * otherwise falls back to Nodemailer (Gmail SMTP in dev, Ethereal/stream in test).
+ */
+const dispatchTransactionalEmail = async ({ to, subject, html, text, attachments = [] }) => {
+  if (isResendConfigured()) {
+    return await sendViaResend({ to, subject, html, text, attachments });
+  }
+
+  const transportInfo = await getMailerTransport();
+  if (!transportInfo.configured && !transportInfo.isTest) {
+    return {
+      success: false,
+      configured: false,
+      status: "not_configured",
+      error: "Email provider is not configured (set RESEND_API_KEY or SMTP credentials).",
+    };
+  }
+
+  const fromAddress = getSanitizedFromAddress();
+  console.log(`[Mailer] Connecting to ${transportInfo.host}:${transportInfo.port} to send email to ${to}...`);
+
+  const info = await transportInfo.transporter.sendMail({
+    from: fromAddress,
+    to,
+    subject,
+    html,
+    ...(text ? { text } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
+  });
+
+  let previewUrl = null;
+  if (transportInfo.isTest && info.messageId) {
+    previewUrl = nodemailer.getTestMessageUrl(info);
+  }
+
+  console.log(`[Mailer] ✅ Email accepted by ${transportInfo.host}. Message ID: ${info.messageId}`);
+
+  return {
+    success: true,
+    configured: transportInfo.configured,
+    provider: transportInfo.host,
+    messageId: info.messageId,
+    providerResponse: info.response || "Accepted",
+    previewUrl,
+  };
 };
 
 /**
@@ -202,6 +363,17 @@ export const getMailerTransport = async () => {
  */
 export const verifySMTPConnection = async () => {
   try {
+    if (isResendConfigured()) {
+      console.log(`[Mailer] ✅ Email delivery configured via Resend HTTPS API (from: ${getResendFromAddress()})`);
+      return {
+        verified: true,
+        isTest: false,
+        configured: true,
+        provider: "resend",
+        user: getResendFromAddress(),
+      };
+    }
+
     const transportInfo = await getMailerTransport();
 
     if (!transportInfo.configured) {
@@ -214,12 +386,12 @@ export const verifySMTPConnection = async () => {
           message: "Using Ethereal mock account for automated test mode.",
         };
       }
-      console.warn("[Mailer] ⚠️ SMTP is not configured in server/.env (SMTP_USER / SMTP_PASS empty). Real email delivery is disabled.");
+      console.warn("[Mailer] ⚠️ Email provider not configured (set RESEND_API_KEY for production or SMTP_USER/SMTP_PASS for local dev).");
       return {
         verified: false,
         isTest: false,
         configured: false,
-        error: "SMTP_USER and SMTP_PASS are missing in server/.env.",
+        error: "Email provider is not configured.",
       };
     }
 
@@ -258,7 +430,7 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
       console.warn(`[Mailer] ⚠️ Cannot send email: invalid or missing recipient email for user ID: ${user?._id || "unknown"}`);
       return {
         success: false,
-        configured: isSMTPConfigured(),
+        configured: isEmailConfigured(),
         status: "failed",
         error: "Recipient user email is missing or invalid in database.",
         recipientEmail: toEmail || null,
@@ -267,15 +439,14 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
 
     console.log(`[Mailer] Step 1/4: Recipient email resolved from database: ${toEmail} (User ID: ${user._id})`);
 
-    // 2. Check if SMTP is configured
-    const transportInfo = await getMailerTransport();
-    if (!transportInfo.configured && !transportInfo.isTest) {
-      console.warn(`[Mailer] ⚠️ SMTP credentials not configured in server/.env. Real email delivery skipped for recipient: ${toEmail}`);
+    // 2. Check if email provider (Resend HTTPS API or SMTP, or test mock) is available
+    if (!isEmailConfigured() && process.env.NODE_ENV !== "test") {
+      console.warn(`[Mailer] ⚠️ Email provider not configured. Real email delivery skipped for recipient: ${toEmail}`);
       return {
         success: false,
         configured: false,
         status: "not_configured",
-        error: "SMTP credentials (SMTP_USER and SMTP_PASS) are not configured in server/.env. Real email delivery skipped.",
+        error: "Email provider is not configured (set RESEND_API_KEY or SMTP credentials).",
         recipientEmail: toEmail,
       };
     }
@@ -286,9 +457,6 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
     const amountINR = (payment.amount / 100).toFixed(2);
     const invoiceNumber = payment.invoiceNumber || "YT-INV-TEMP";
     const transactionId = payment.razorpayPaymentId || payment._id.toString();
-
-    // Determine FROM address - ensure authenticated SMTP_USER is strictly used to comply with Gmail anti-spoofing policies
-    const fromAddress = getSanitizedFromAddress();
 
     const paymentDateStr = payment.paidAt
       ? new Date(payment.paidAt).toLocaleDateString("en-IN", {
@@ -418,10 +586,9 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
       </html>
     `;
 
-    // 6. Connect and dispatch email via Nodemailer
-    console.log(`[Mailer] Step 3/4: Connecting to ${transportInfo.host}:${transportInfo.port} to send email to ${toEmail}...`);
-    const info = await transportInfo.transporter.sendMail({
-      from: fromAddress,
+    // 6. Dispatch via Resend HTTPS API (if RESEND_API_KEY is set) or Nodemailer SMTP
+    console.log(`[Mailer] Step 3/4: Dispatching subscription invoice email to ${toEmail}...`);
+    const dispatchResult = await dispatchTransactionalEmail({
       to: toEmail,
       subject: "YourTube Premium Subscription Activated – Payment Confirmation",
       html: htmlBody,
@@ -434,30 +601,34 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
       ],
     });
 
-    console.log(`[Mailer] Step 4/4: ✅ Email successfully accepted by provider (${transportInfo.host}). Message ID: ${info.messageId}, Response: ${info.response || "Accepted"}`);
+    if (!dispatchResult.success) {
+      return {
+        success: false,
+        configured: dispatchResult.configured ?? isEmailConfigured(),
+        status: dispatchResult.status || "failed",
+        error: dispatchResult.error || "Email provider failed to accept message.",
+        recipientEmail: toEmail,
+      };
+    }
 
-    let previewUrl = null;
-    if (transportInfo.isTest && info.messageId) {
-      previewUrl = nodemailer.getTestMessageUrl(info);
-      if (previewUrl) {
-        console.log(`[Mailer] 🔗 Test message preview URL: ${previewUrl}`);
-      }
+    if (dispatchResult.previewUrl) {
+      console.log(`[Mailer] 🔗 Test message preview URL: ${dispatchResult.previewUrl}`);
     }
 
     return {
       success: true,
-      configured: transportInfo.configured,
+      configured: dispatchResult.configured,
       status: "sent",
-      messageId: info.messageId,
-      providerResponse: info.response,
-      previewUrl,
+      messageId: dispatchResult.messageId,
+      providerResponse: dispatchResult.providerResponse,
+      previewUrl: dispatchResult.previewUrl || null,
       recipientEmail: toEmail,
     };
   } catch (err) {
     console.error(`[Mailer] ❌ Error delivering subscription invoice email to ${user?.email || "unknown"}: ${err.message}`);
     return {
       success: false,
-      configured: isSMTPConfigured(),
+      configured: isEmailConfigured(),
       status: "failed",
       error: err.message,
       recipientEmail: user?.email || null,
@@ -478,49 +649,50 @@ export const sendDiagnosticTestEmail = async (recipientEmail) => {
       };
     }
 
-    const transportInfo = await getMailerTransport();
-    if (!transportInfo.configured && !transportInfo.isTest) {
-      return {
-        success: false,
-        error: "SMTP credentials are not configured in server/.env.",
-      };
-    }
+    const activeProvider = isResendConfigured()
+      ? "Resend HTTPS API"
+      : `${process.env.SMTP_HOST || "smtp.gmail.com"}:${process.env.SMTP_PORT || "465"}`;
+    const activeSender = isResendConfigured()
+      ? getResendFromAddress()
+      : getSanitizedFromAddress();
 
-    const fromAddress = getSanitizedFromAddress();
-
-    const info = await transportInfo.transporter.sendMail({
-      from: fromAddress,
+    const dispatchResult = await dispatchTransactionalEmail({
       to,
-      subject: "YourTube - Gmail SMTP Delivery Verification Test",
-      text: `Hello!\n\nThis is a verified test email sent from YourTube via Gmail SMTP (${transportInfo.host}:${transportInfo.port}).\n\nTimestamp: ${new Date().toISOString()}\nSender: ${transportInfo.user}\nRecipient: ${to}\n`,
+      subject: "YourTube - Email Delivery Verification Test",
+      text: `Hello!\n\nThis is a verified test email sent from YourTube via ${activeProvider}.\n\nTimestamp: ${new Date().toISOString()}\nSender: ${activeSender}\nRecipient: ${to}\n`,
       html: `
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; padding: 24px; border: 1px solid #e5e7eb; border-radius: 12px; max-width: 520px; margin: 0 auto; background: #ffffff;">
           <div style="border-bottom: 2px solid #dc2626; padding-bottom: 12px; margin-bottom: 16px;">
             <h2 style="color: #dc2626; margin: 0; font-size: 22px;">YourTube Delivery Verification</h2>
-            <p style="margin: 4px 0 0; color: #6b7280; font-size: 13px;">Gmail SMTP Genuine Dispatch Confirmation</p>
+            <p style="margin: 4px 0 0; color: #6b7280; font-size: 13px;">Transactional Email Genuine Dispatch Confirmation</p>
           </div>
-          <p style="font-size: 14px; color: #374151; line-height: 1.5;">This email confirms that <strong>Gmail SMTP</strong> is authenticated and actively delivering transactional emails from YourTube.</p>
+          <p style="font-size: 14px; color: #374151; line-height: 1.5;">This email confirms that <strong>${activeProvider}</strong> is authenticated and actively delivering transactional emails from YourTube.</p>
           <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin: 20px 0; background: #f9fafb; border-radius: 8px; overflow: hidden; border: 1px solid #f3f4f6;">
-            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">SMTP Host</td><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; font-weight: bold; text-align: right;">${transportInfo.host}:${transportInfo.port}</td></tr>
-            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Authenticated Sender</td><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; font-weight: bold; text-align: right;">${transportInfo.user}</td></tr>
+            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Provider</td><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; font-weight: bold; text-align: right;">${activeProvider}</td></tr>
+            <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Sender</td><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; font-weight: bold; text-align: right;">${activeSender}</td></tr>
             <tr><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Recipient</td><td style="padding: 10px 14px; border-bottom: 1px solid #e5e7eb; font-weight: bold; text-align: right;">${to}</td></tr>
             <tr><td style="padding: 10px 14px; color: #6b7280;">Timestamp</td><td style="padding: 10px 14px; font-weight: bold; text-align: right;">${new Date().toLocaleString("en-IN")}</td></tr>
           </table>
           <div style="background-color: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 6px; padding: 10px 14px; font-size: 13px; color: #065f46; font-weight: 600;">
-            ✓ SMTP Provider Accepted and Transmitted
+            ✓ Provider Accepted and Transmitted
           </div>
         </div>
       `,
     });
 
-    console.log(`[Mailer] ✅ Test email accepted by SMTP provider (${transportInfo.host}). Message ID: ${info.messageId}`);
+    if (!dispatchResult.success) {
+      return {
+        success: false,
+        error: dispatchResult.error || "Failed to send diagnostic email.",
+      };
+    }
 
     return {
       success: true,
-      messageId: info.messageId,
-      response: info.response,
+      messageId: dispatchResult.messageId,
+      response: dispatchResult.providerResponse,
       recipientEmail: to,
-      provider: transportInfo.host,
+      provider: dispatchResult.provider,
     };
   } catch (err) {
     console.error(`[Mailer] ❌ Error sending test email: ${err.message}`);
@@ -545,15 +717,14 @@ export const sendSecurityOtpEmail = async ({
   expiryMinutes = 5,
 }) => {
   try {
-    const transportInfo = await getMailerTransport();
-    if (!transportInfo.configured && !transportInfo.isTest) {
+    if (!isEmailConfigured() && process.env.NODE_ENV !== "test") {
       return {
         success: false,
-        error: "SMTP credentials are not configured in server/.env.",
+        status: "not_configured",
+        error: "Email provider is not configured.",
       };
     }
 
-    const fromAddress = getSanitizedFromAddress();
     const locationString = [city, state, country].filter(Boolean).join(", ");
 
     const htmlBody = `
@@ -626,20 +797,28 @@ export const sendSecurityOtpEmail = async ({
       </html>
     `;
 
-    const info = await transportInfo.transporter.sendMail({
-      from: fromAddress,
+    const dispatchResult = await dispatchTransactionalEmail({
       to: toEmail,
       subject: `YourTube Security: ${otp} is your verification code`,
       html: htmlBody,
     });
 
-    console.log(`[Mailer] ✅ Security OTP email sent to ${toEmail}. Message ID: ${info.messageId}`);
+    if (!dispatchResult.success) {
+      return {
+        success: false,
+        status: dispatchResult.status || "failed",
+        error: dispatchResult.error || "Failed to send OTP email.",
+      };
+    }
+
+    console.log(`[Mailer] ✅ Security OTP email accepted by provider for ${toEmail}. Message ID: ${dispatchResult.messageId}`);
 
     return {
       success: true,
-      messageId: info.messageId,
-      response: info.response,
+      messageId: dispatchResult.messageId,
+      response: dispatchResult.providerResponse,
       recipientEmail: toEmail,
+      provider: dispatchResult.provider,
     };
   } catch (error) {
     console.error(`[Mailer] ❌ Error sending security OTP email to ${toEmail}:`, error.message);

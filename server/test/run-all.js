@@ -15,6 +15,7 @@ const testSuites = [
   "final-independent-verification.test.js",
   "storage-dual-mode.test.js",
   "otp-verification-enhanced.test.js",
+  "production-recovery.test.js",
 ];
 
 async function runSuite(suiteFile) {

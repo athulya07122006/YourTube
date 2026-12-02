@@ -23,6 +23,13 @@ axiosInstance.interceptors.request.use(
         }
       }
 
+      if (typeof window !== "undefined") {
+        const storedDeviceId = localStorage.getItem("yourtube_device_id");
+        if (storedDeviceId) {
+          config.headers["x-device-id"] = storedDeviceId;
+        }
+      }
+
       if (typeof window !== "undefined" && auth?.currentUser) {
         const token = await auth.currentUser.getIdToken();
         if (token) {

@@ -29,7 +29,13 @@ export const login = async (req, res) => {
         if (!firebaseAuth) {
           return res.status(500).json({ message: "Firebase Admin is not initialized." });
         }
-        const decodedToken = await firebaseAuth.verifyIdToken(token);
+        let decodedToken;
+        try {
+          decodedToken = await firebaseAuth.verifyIdToken(token);
+        } catch (tokenError) {
+          console.error("Login Firebase token verification failed:", tokenError.message);
+          return res.status(401).json({ message: "Invalid or expired authentication token." });
+        }
         email = decodedToken.email?.toLowerCase();
         name = decodedToken.name || decodedToken.email?.split("@")[0];
         image = decodedToken.picture;

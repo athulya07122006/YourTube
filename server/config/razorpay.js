@@ -2,7 +2,7 @@ import Razorpay from "razorpay";
 import {
   verifySMTPConnection,
   logSMTPDiagnostics,
-  isSMTPConfigured,
+  isEmailConfigured,
 } from "../services/mailer.js";
 
 /**
@@ -64,12 +64,12 @@ export const checkStartupServicesConfig = async () => {
   // Safe SMTP environment diagnostics
   logSMTPDiagnostics();
 
-  if (isSMTPConfigured()) {
+  if (isEmailConfigured()) {
     if (process.env.NODE_ENV !== "test") {
       await verifySMTPConnection();
     }
   } else {
-    console.log("⚠️  SMTP Mailer: Not configured in server/.env (Set SMTP_USER and SMTP_PASS for genuine Gmail inbox delivery)");
+    console.log("⚠️  Email Provider: Not configured (Set RESEND_API_KEY on Render or SMTP_USER/SMTP_PASS locally)");
   }
   console.log("--------------------------------------------------");
 };

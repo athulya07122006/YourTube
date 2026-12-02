@@ -1,36 +1,74 @@
 import mongoose from "mongoose";
 import fs from "fs";
 import path from "path";
-import { execSync } from "child_process";
+import { execFile } from "child_process";
+import { promisify } from "util";
 import video from "../Modals/video.js";
 import WatchTime from "../Modals/watchTime.js";
 import { validateVideoSignature } from "../filehelper/videoSignature.js";
 import { PLANS, getEffectivePlan } from "../config/plans.js";
-import { uploadVideoFile, streamVideo } from "../services/storageService.js";
+import { uploadVideoFile, deleteR2Object, getStorageDriver, streamVideo } from "../services/storageService.js";
+
+const execFileAsync = promisify(execFile);
+
+const isAbortError = (err) => {
+  return Boolean(
+    err &&
+      (err.name === "AbortError" ||
+        err.code === "ABORT_ERR" ||
+        err.code === "ERR_CANCELED")
+  );
+};
 
 /**
- * Optionally remux MP4 videos with moov atom at beginning (faststart)
- * if ffmpeg is available on the system.
+ * Optionally remux MP4/MOV videos asynchronously with moov atom at beginning (faststart)
+ * if ffmpeg is available on the system, without blocking the Node.js event loop.
  */
-const tryRemuxFaststart = (filePath) => {
+export const tryRemuxFaststart = async (
+  filePath,
+  { ffmpegBin = "ffmpeg", timeoutMs = 30000, signal } = {}
+) => {
+  const tempOut = filePath + ".faststart.mp4";
   try {
+    if (signal?.aborted) {
+      return filePath;
+    }
+
     const ext = path.extname(filePath).toLowerCase();
     if (ext !== ".mp4" && ext !== ".mov") return filePath;
 
-    // Check if ffmpeg is installed
-    execSync("ffmpeg -version", { stdio: "ignore" });
-
-    const tempOut = filePath + ".faststart.mp4";
-    execSync(`ffmpeg -y -i "${filePath}" -c copy -movflags +faststart "${tempOut}"`, {
-      stdio: "ignore",
+    // Check if ffmpeg is installed asynchronously
+    await execFileAsync(ffmpegBin, ["-version"], {
+      timeout: Math.min(timeoutMs, 5000),
+      ...(signal ? { signal } : {}),
     });
 
-    if (fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0) {
-      fs.unlinkSync(filePath);
-      fs.renameSync(tempOut, filePath);
+    if (signal?.aborted) {
+      return filePath;
     }
-  } catch {
-    // If ffmpeg is unavailable or remux fails, proceed with original file
+
+    await execFileAsync(
+      ffmpegBin,
+      ["-y", "-i", filePath, "-c", "copy", "-movflags", "+faststart", tempOut],
+      {
+        timeout: timeoutMs,
+        ...(signal ? { signal } : {}),
+      }
+    );
+
+    if (!signal?.aborted && fs.existsSync(tempOut) && fs.statSync(tempOut).size > 0) {
+      await fs.promises.unlink(filePath);
+      await fs.promises.rename(tempOut, filePath);
+    } else if (fs.existsSync(tempOut)) {
+      await fs.promises.unlink(tempOut);
+    }
+  } catch (err) {
+    // If ffmpeg is unavailable, cancelled, times out, or fails, clean up partial output and keep original file
+    try {
+      if (fs.existsSync(tempOut)) {
+        await fs.promises.unlink(tempOut);
+      }
+    } catch {}
   }
   return filePath;
 };
@@ -44,54 +82,142 @@ export const uploadvideo = async (req, res) => {
     return res.status(400).json({ message: "Please upload a valid video file (MP4, WebM, MOV, AVI)." });
   }
 
-  // 1. HARDEN UPLOADS: Validate real video container signature (magic bytes)
-  const signatureCheck = validateVideoSignature(req.file.path);
-  if (!signatureCheck.valid) {
-    // Immediately delete the invalid/fake file from disk
+  const cancelController = new AbortController();
+  // NOTE: IncomingMessage.destroyed becomes true once Multer finishes reading EOF (req.complete === true),
+  // so only treat pre-completion aborts or already-closed response sockets as client cancellation.
+  let clientCancelled = Boolean(
+    req.aborted || (req.complete === false && req.destroyed) || res.closed
+  );
+  let responseCompleted = false;
+
+  if (clientCancelled) {
+    cancelController.abort();
+  }
+
+  const handleRequestAborted = () => {
+    if (!responseCompleted) {
+      clientCancelled = true;
+      cancelController.abort();
+    }
+  };
+
+  const handleResponseClose = () => {
+    if (!responseCompleted && !res.writableFinished) {
+      clientCancelled = true;
+      cancelController.abort();
+    }
+  };
+
+  if (typeof req.on === "function") {
+    req.on("aborted", handleRequestAborted);
+  }
+  if (typeof res.on === "function") {
+    res.on("close", handleResponseClose);
+  }
+
+  const isUploadCancelled = () => clientCancelled || cancelController.signal.aborted;
+
+  const removeTempFile = () => {
     try {
-      if (fs.existsSync(req.file.path)) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
     } catch (unlinkErr) {
-      console.error("Error deleting invalid uploaded file:", unlinkErr);
+      console.error("Failed to clean up temp upload file:", unlinkErr);
     }
-    return res.status(400).json({
-      message: signatureCheck.error || "Invalid video file signature. Uploaded file is corrupted or not a valid video format.",
-    });
-  }
+  };
 
-  // 2. Optional: faststart remux for fast playback streaming
-  tryRemuxFaststart(req.file.path);
-
-  const { videotitle, videochanel } = req.body;
-  if (!videotitle || !videotitle.trim()) {
+  const cleanupUnreferencedR2Object = async (candidateKey, candidateFilepath) => {
+    if (!candidateKey || getStorageDriver() !== "r2") return;
     try {
-      fs.unlinkSync(req.file.path);
-    } catch {}
-    return res.status(400).json({ message: "Video title is required." });
-  }
+      const existingRecord = await video.exists({
+        $or: [
+          { storageKey: candidateKey },
+          ...(candidateFilepath ? [{ filepath: candidateFilepath }] : []),
+        ],
+      });
+      if (!existingRecord) {
+        await deleteR2Object(candidateKey);
+      }
+    } catch (cleanupErr) {
+      console.error(
+        `Failed to clean up newly uploaded R2 object (${candidateKey}):`,
+        cleanupErr
+      );
+    }
+  };
 
-  // Derive uploader strictly from verified auth token - NEVER trust client request body
-  if (!req.user || !req.user._id) {
-    try {
-      fs.unlinkSync(req.file.path);
-    } catch {}
-    return res.status(401).json({ message: "Authentication required to upload videos." });
-  }
-
-  const uploaderId = req.user._id;
-
-  const channelName = (req.user && req.user.channelname) || videochanel || "My Channel";
-  const isPremium = req.body.isPremium === "true" || req.body.isPremium === true;
-
-  const filename = path.basename(req.file.path);
+  let storageResult = null;
+  let candidateR2Key = null;
+  let candidateR2Filepath = null;
+  let r2TransferAttempted = false;
 
   try {
-    const storageResult = await uploadVideoFile({
+    if (isUploadCancelled()) {
+      removeTempFile();
+      return !res.headersSent
+        ? res.status(499).json({ message: "Upload cancelled by client." })
+        : undefined;
+    }
+
+    // 1. HARDEN UPLOADS: Validate real video container signature (magic bytes)
+    const signatureCheck = validateVideoSignature(req.file.path);
+    if (!signatureCheck.valid) {
+      removeTempFile();
+      return res.status(400).json({
+        message: signatureCheck.error || "Invalid video file signature. Uploaded file is corrupted or not a valid video format.",
+      });
+    }
+
+    const { videotitle, videochanel } = req.body;
+    if (!videotitle || !videotitle.trim()) {
+      removeTempFile();
+      return res.status(400).json({ message: "Video title is required." });
+    }
+
+    // Derive uploader strictly from verified auth token - NEVER trust client request body
+    if (!req.user || !req.user._id) {
+      removeTempFile();
+      return res.status(401).json({ message: "Authentication required to upload videos." });
+    }
+
+    // 2. Optional: non-blocking faststart remux for fast playback streaming
+    await tryRemuxFaststart(req.file.path, { signal: cancelController.signal });
+
+    if (isUploadCancelled()) {
+      removeTempFile();
+      return !res.headersSent
+        ? res.status(499).json({ message: "Upload cancelled by client." })
+        : undefined;
+    }
+
+    const uploaderId = req.user._id;
+    const channelName = (req.user && req.user.channelname) || videochanel || "My Channel";
+    const isPremium = req.body.isPremium === "true" || req.body.isPremium === true;
+    const filename = path.basename(req.file.path);
+
+    if (getStorageDriver() === "r2") {
+      candidateR2Key = `videos/${filename}`;
+      candidateR2Filepath = `r2://${candidateR2Key}`;
+      r2TransferAttempted = true;
+    }
+
+    storageResult = await uploadVideoFile({
       localFilePath: req.file.path,
       filename,
       mimetype: signatureCheck.mimetype || req.file.mimetype || "video/mp4",
+      abortSignal: cancelController.signal,
     });
+
+    if (isUploadCancelled()) {
+      removeTempFile();
+      if (storageResult?.storageType === "r2") {
+        await cleanupUnreferencedR2Object(storageResult.storageKey, storageResult.filepath);
+      }
+      return !res.headersSent
+        ? res.status(499).json({ message: "Upload cancelled by client." })
+        : undefined;
+    }
 
     const newVideo = new video({
       videotitle: videotitle.trim(),
@@ -107,18 +233,45 @@ export const uploadvideo = async (req, res) => {
     });
 
     await newVideo.save();
+    responseCompleted = true;
     return res.status(201).json({
       message: "file uploaded successfully",
       video: newVideo,
     });
   } catch (error) {
-    console.error("Video upload error:", error);
-    try {
-      if (fs.existsSync(req.file.path)) {
-        fs.unlinkSync(req.file.path);
-      }
-    } catch {}
+    const cancelled = isUploadCancelled() || isAbortError(error);
+    if (!cancelled) {
+      console.error("Video upload error:", error);
+    }
+
+    removeTempFile();
+
+    if (storageResult?.storageType === "r2" && storageResult?.storageKey) {
+      await cleanupUnreferencedR2Object(storageResult.storageKey, storageResult.filepath);
+    } else if (cancelled && r2TransferAttempted && candidateR2Key) {
+      await cleanupUnreferencedR2Object(candidateR2Key, candidateR2Filepath);
+    }
+
+    if (res.headersSent) {
+      return;
+    }
+
+    if (cancelled) {
+      return res.status(499).json({ message: "Upload cancelled by client." });
+    }
+
     return res.status(500).json({ message: "Something went wrong during video upload." });
+  } finally {
+    if (typeof req.off === "function") {
+      req.off("aborted", handleRequestAborted);
+    } else if (typeof req.removeListener === "function") {
+      req.removeListener("aborted", handleRequestAborted);
+    }
+    if (typeof res.off === "function") {
+      res.off("close", handleResponseClose);
+    } else if (typeof res.removeListener === "function") {
+      res.removeListener("close", handleResponseClose);
+    }
   }
 };
 

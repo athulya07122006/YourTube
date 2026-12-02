@@ -416,6 +416,11 @@ export default function VideoPlayer({
     finishAdPlayback();
   }, [currentAd, video?._id, finishAdPlayback]);
 
+  const handleAdError = useCallback(() => {
+    console.warn("Ad video playback failed; skipping to main video.");
+    finishAdPlayback();
+  }, [finishAdPlayback]);
+
   const handleAdTimeUpdate = useCallback(() => {
     const adEl = adVideoRef.current;
     if (!adEl) return;
@@ -1188,6 +1193,7 @@ export default function VideoPlayer({
             onLoadedMetadata={handleAdLoadedMetadata}
             onTimeUpdate={handleAdTimeUpdate}
             onEnded={handleAdEnded}
+            onError={handleAdError}
             onClick={handleAdClickThrough}
           />
 

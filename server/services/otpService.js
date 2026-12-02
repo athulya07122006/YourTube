@@ -118,14 +118,22 @@ export const createAndSendOTPChallenge = async ({
 
   // For unit tests: in test mode, return testOtp for assertion purposes ONLY
   const isTestMode = process.env.NODE_ENV === "test";
+  const emailSent = Boolean(dispatchResult?.success);
+
+  if (!emailSent) {
+    // Allow immediate resend when initial delivery failed instead of enforcing a 60s cooldown
+    challenge.lastSentAt = new Date(0);
+    await challenge.save();
+  }
 
   return {
     challengeId,
     deliveryMethod,
     maskedDestination: deliveryMethod === "email" ? maskEmail(user.email) : maskPhoneNumber(user.phoneNumber),
     expiresAt,
-    cooldownSeconds: 60,
-    emailSent: dispatchResult?.success || false,
+    cooldownSeconds: emailSent ? 60 : 0,
+    emailSent,
+    deliveryFailed: !emailSent,
     emailError: isTestMode ? (dispatchResult?.error || null) : null,
     ...(isTestMode ? { _testOtp: rawOtp } : {}),
   };
@@ -180,7 +188,9 @@ export const resendOTP = async (challengeId, user) => {
 
   const isTestMode = process.env.NODE_ENV === "test";
 
-  if (dispatchResult && !dispatchResult.success && !isTestMode) {
+  if (!dispatchResult || !dispatchResult.success) {
+    challenge.lastSentAt = new Date(0);
+    await challenge.save();
     return {
       success: false,
       deliveryFailed: true,
@@ -194,7 +204,7 @@ export const resendOTP = async (challengeId, user) => {
     maskedDestination: maskEmail(user.email),
     expiresAt: challenge.expiresAt,
     cooldownSeconds: 60,
-    emailSent: dispatchResult?.success || false,
+    emailSent: true,
     ...(isTestMode ? { _testOtp: rawOtp } : {}),
   };
 };

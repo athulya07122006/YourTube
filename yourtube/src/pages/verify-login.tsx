@@ -20,6 +20,8 @@ interface ChallengeData {
     state?: string;
     country?: string;
   };
+  emailSent?: boolean;
+  deliveryFailed?: boolean;
   _testOtp?: string; // provided only in test environments
 }
 
@@ -55,7 +57,10 @@ export default function VerifyLoginPage() {
           setSecondsRemaining(diffSec || 300);
         }
 
-        if (typeof parsed.cooldownSeconds === "number") {
+        if (parsed.emailSent === false || parsed.deliveryFailed) {
+          setCooldown(0);
+          setErrorMsg("Unable to send the OTP right now. Please try again later.");
+        } else if (typeof parsed.cooldownSeconds === "number") {
           setCooldown(parsed.cooldownSeconds);
         }
       } catch (e) {
@@ -167,6 +172,9 @@ export default function VerifyLoginPage() {
       );
 
       if (res.data?.success) {
+        if (typeof window !== "undefined" && res.data?.deviceId) {
+          localStorage.setItem("yourtube_device_id", res.data.deviceId);
+        }
         toast.success("Security verification successful! Device trusted.");
         completeOtpVerification(res.data.user);
         router.replace("/");
@@ -211,14 +219,24 @@ export default function VerifyLoginPage() {
         { headers }
       );
 
-      if (res.data?.success) {
+      if (res.data?.success && res.data?.emailSent !== false) {
+        const updatedChallenge = {
+          ...challenge,
+          emailSent: true,
+          deliveryFailed: false,
+        };
+        setChallenge(updatedChallenge);
+        if (typeof window !== "undefined") {
+          sessionStorage.setItem("otp_challenge", JSON.stringify(updatedChallenge));
+        }
         toast.success(`New verification code sent to ${challenge.maskedDestination}`);
         setCooldown(60);
         setSecondsRemaining(300);
         setOtpDigits(["", "", "", "", "", ""]);
         inputRefs.current[0]?.focus();
       } else {
-        setErrorMsg(res.data?.message || "Unable to send the OTP right now. Please try again later.");
+        setCooldown(0);
+        setErrorMsg(res.data?.error || res.data?.message || "Unable to send the OTP right now. Please try again later.");
       }
     } catch (err: any) {
       if (!err.response || err.code === "ERR_NETWORK" || err.message?.toLowerCase().includes("network")) {
@@ -226,7 +244,7 @@ export default function VerifyLoginPage() {
       } else if (err.response?.status === 429) {
         setErrorMsg(err.response?.data?.message || "Too many incorrect attempts. Please try again later.");
       } else {
-        setErrorMsg("Unable to send the OTP right now. Please try again later.");
+        setErrorMsg(err.response?.data?.error || err.response?.data?.message || "Unable to send the OTP right now. Please try again later.");
       }
     } finally {
       setResending(false);
@@ -275,9 +293,15 @@ export default function VerifyLoginPage() {
         {/* Destination Information */}
         <div className="flex items-center justify-center gap-2 text-xs text-gray-700 bg-red-50/60 p-3 rounded-lg border border-red-100">
           <Mail className="w-4 h-4 text-red-600 flex-shrink-0" />
-          <span>
-            Code sent to <strong className="font-semibold">{challenge?.maskedDestination || "your registered email"}</strong>
-          </span>
+          {challenge?.emailSent === false || challenge?.deliveryFailed ? (
+            <span>
+              Unable to send the OTP to <strong className="font-semibold">{challenge?.maskedDestination || "your registered email"}</strong>. Please try resending the code.
+            </span>
+          ) : (
+            <span>
+              Code sent to <strong className="font-semibold">{challenge?.maskedDestination || "your registered email"}</strong>
+            </span>
+          )}
         </div>
 
         {/* OTP Input Form */}

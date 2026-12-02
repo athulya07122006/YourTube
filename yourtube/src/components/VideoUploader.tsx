@@ -1,5 +1,6 @@
+import axios from "axios";
 import { Check, FileVideo, Upload, X } from "lucide-react";
-import React, { ChangeEvent, useRef, useState } from "react";
+import React, { ChangeEvent, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -15,6 +16,14 @@ const VideoUploader = ({ channelId, channelName, onUploadSuccess }: any) => {
   const [isPremium, setIsPremium] = useState(false);
   const [uploadComplete, setUploadComplete] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const isCancelledRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
   const handlefilechange = (e: ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (files && files.length > 0) {
@@ -35,6 +44,7 @@ const VideoUploader = ({ channelId, channelName, onUploadSuccess }: any) => {
     }
   };
   const resetForm = () => {
+    abortControllerRef.current = null;
     setVideoFile(null);
     setVideoTitle("");
     setIsPremium(false);
@@ -47,42 +57,69 @@ const VideoUploader = ({ channelId, channelName, onUploadSuccess }: any) => {
   };
   const cancelUpload = () => {
     if (isUploading) {
+      isCancelledRef.current = true;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      resetForm();
       toast.error("Your video upload has been cancelled");
+      return;
     }
+    resetForm();
   };
   const handleUpload = async () => {
     if (!videoFile || !videoTitle.trim()) {
       toast.error("Please provide file and title");
       return;
     }
+    isCancelledRef.current = false;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     const formdata = new FormData();
     formdata.append("file", videoFile);
     formdata.append("videotitle", videoTitle);
     formdata.append("videochanel", channelName);
     formdata.append("uploader", channelId);
     formdata.append("isPremium", String(isPremium));
-    console.log(formdata)
+
     try {
       setIsUploading(true);
       setUploadProgress(0);
-      const res = await axiosInstance.post("/video/upload", formdata, {
-         headers: {
-    "Content-Type": "multipart/form-data", // ✅ MUST for FormData
-  },
+      await axiosInstance.post("/video/upload", formdata, {
+        headers: {
+          "Content-Type": "multipart/form-data", // ✅ MUST for FormData
+        },
+        signal: controller.signal,
         onUploadProgress: (progresEvent: any) => {
+          if (isCancelledRef.current || !progresEvent.total) return;
           const progress = Math.round(
             (progresEvent.loaded * 100) / progresEvent.total
           );
           setUploadProgress(progress);
         },
       });
+      if (controller.signal.aborted || isCancelledRef.current) {
+        return;
+      }
       toast.success("Upload successfully");
       resetForm();
       if (onUploadSuccess) onUploadSuccess();
-    } catch (error) {
+    } catch (error: any) {
+      if (
+        axios.isCancel(error) ||
+        error?.name === "CanceledError" ||
+        error?.name === "AbortError" ||
+        error?.code === "ERR_CANCELED" ||
+        isCancelledRef.current
+      ) {
+        return;
+      }
       console.error("Error uploading video:", error);
       toast.error("There was an error uploading your video. Please try again.");
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsUploading(false);
     }
   };

@@ -18,6 +18,20 @@ import {
 import { getThemeStateForUser } from "../services/themeService.js";
 
 /**
+ * Sets cross-site compatible HTTP-only device cookie without using it for authentication.
+ */
+const setDeviceCookie = (res, deviceId) => {
+  if (!deviceId) return;
+  const isProd = process.env.NODE_ENV === "production";
+  res.cookie("yourtube_device_id", deviceId, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? "none" : "lax",
+    maxAge: 365 * 24 * 60 * 60 * 1000, // 1 year
+  });
+};
+
+/**
  * POST /auth/login-security/check (verifyAuth)
  * Evaluates whether current sign-in is from a recognized device & location.
  * Allows normal access if recognized; returns otp_required if new device/city/state.
@@ -31,14 +45,7 @@ export const checkLoginSecurity = async (req, res) => {
     const assessment = await evaluateLoginSecurity(req.user, req);
 
     // Set HTTP-only device identifier cookie if newly generated or missing
-    if (assessment.deviceId) {
-      res.cookie("yourtube_device_id", assessment.deviceId, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: "lax",
-        maxAge: 365 * 24 * 60 * 60 * 1000, // 1 year
-      });
-    }
+    setDeviceCookie(res, assessment.deviceId);
 
     if (assessment.status === "allowed") {
       // Update lastLoginAt on recognized trusted device
@@ -125,7 +132,8 @@ export const checkLoginSecurity = async (req, res) => {
       maskedDestination: otpResult.maskedDestination,
       expiresAt: otpResult.expiresAt,
       cooldownSeconds: otpResult.cooldownSeconds,
-      emailSent: otpResult.emailSent,
+      emailSent: Boolean(otpResult.emailSent),
+      deliveryFailed: Boolean(otpResult.deliveryFailed),
       deviceId: assessment.deviceId,
       deviceMetadata: assessment.deviceMetadata,
       ...(isTestMode && otpResult._testOtp ? { _testOtp: otpResult._testOtp } : {}),
@@ -302,21 +310,14 @@ export const verifyOtp = async (req, res) => {
     });
 
     // Set HTTP-only device cookie
-    if (meta.deviceId) {
-      res.cookie("yourtube_device_id", meta.deviceId, {
-        httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
-        sameSite: "lax",
-        maxAge: 365 * 24 * 60 * 60 * 1000,
-      });
-    }
+    setDeviceCookie(res, meta.deviceId || effectiveDeviceId);
 
     const themeState = getThemeStateForUser(targetUser);
 
     return res.status(200).json({
       success: true,
       message: "Security verification successful. Device has been trusted.",
-      deviceId: meta.deviceId,
+      deviceId: meta.deviceId || effectiveDeviceId,
       themeState,
       user: {
         _id: targetUser._id,

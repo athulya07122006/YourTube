@@ -1,13 +1,39 @@
 import { onAuthStateChanged, signInWithPopup, signOut } from "firebase/auth";
-import { useState, createContext, useEffect, useContext } from "react";
+import { useState, createContext, useEffect, useContext, useRef, createElement } from "react";
 import { provider, auth } from "./firebase";
 import axiosInstance from "./axiosinstance";
+import { toast } from "sonner";
 
 const UserContext = createContext();
+
+const getReadableSignInError = (error) => {
+  const code = error?.code || "";
+  if (code === "auth/popup-closed-by-user") {
+    return "Sign-in was cancelled before completion.";
+  }
+  if (code === "auth/popup-blocked") {
+    return "Sign-in pop-up was blocked by your browser. Please allow pop-ups and try again.";
+  }
+  if (code === "auth/network-request-failed") {
+    return "Network error during sign-in. Please check your connection and try again.";
+  }
+  if (code === "auth/unauthorized-domain") {
+    return "Sign-in is not enabled for this domain.";
+  }
+  return (
+    error?.response?.data?.message ||
+    error?.response?.data?.error ||
+    error?.message ||
+    "Unable to sign in right now. Please try again."
+  );
+};
 
 export const UserProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const popupInFlightRef = useRef(false);
+  const syncPromiseRef = useRef(null);
+  const lastSyncedAuthRef = useRef({ uid: null, timestamp: 0 });
 
   const login = (userdata) => {
     setUser(userdata);
@@ -18,8 +44,10 @@ export const UserProvider = ({ children }) => {
 
   const logout = async () => {
     setUser(null);
+    lastSyncedAuthRef.current = { uid: null, timestamp: 0 };
     if (typeof window !== "undefined") {
       localStorage.removeItem("user");
+      localStorage.removeItem("yourtube_token");
     }
     try {
       await signOut(auth);
@@ -35,57 +63,92 @@ export const UserProvider = ({ children }) => {
     login(userData);
   };
 
-  const handlegooglesignin = async () => {
-    try {
-      const result = await signInWithPopup(auth, provider);
-      const firebaseuser = result.user;
-      const token = await firebaseuser.getIdToken();
+  const syncAuthenticatedUser = async (firebaseuser) => {
+    const token = await firebaseuser.getIdToken();
+    const payload = {
+      email: firebaseuser.email,
+      name: firebaseuser.displayName,
+      image: firebaseuser.photoURL || "https://github.com/shadcn.png",
+    };
 
-      const payload = {
-        email: firebaseuser.email,
-        name: firebaseuser.displayName,
-        image: firebaseuser.photoURL || "https://github.com/shadcn.png",
-      };
+    if (typeof window !== "undefined" && token) {
+      localStorage.setItem("yourtube_token", token);
+    }
 
-      // 1. Ensure user account is provisioned
-      const response = await axiosInstance.post("/user/login", payload, {
+    // 1. Ensure user account is provisioned
+    const response = await axiosInstance.post("/user/login", payload, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    });
+
+    // 2. Perform Adaptive Login Security Check (Device & Location)
+    const secCheck = await axiosInstance.post(
+      "/auth/login-security/check",
+      {},
+      {
         headers: {
           Authorization: `Bearer ${token}`,
         },
-      });
-
-      // 2. Perform Adaptive Login Security Check (Device & Location)
-      const secCheck = await axiosInstance.post(
-        "/auth/login-security/check",
-        {},
-        {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        }
-      );
-
-      if (secCheck.data?.status === "otp_required") {
-        if (typeof window !== "undefined") {
-          sessionStorage.setItem(
-            "otp_challenge",
-            JSON.stringify({
-              ...secCheck.data,
-              token,
-              user: response.data?.result,
-            })
-          );
-          window.location.href = "/verify-login";
-        }
-        return;
       }
+    );
 
-      // Recognized device & location -> allow normal access
-      if (secCheck.data?.user || response.data?.result) {
-        login(secCheck.data?.user || response.data?.result);
+    if (typeof window !== "undefined" && secCheck.data?.deviceId) {
+      localStorage.setItem("yourtube_device_id", secCheck.data.deviceId);
+    }
+
+    lastSyncedAuthRef.current = {
+      uid: firebaseuser.uid || firebaseuser.email || "authenticated",
+      timestamp: Date.now(),
+    };
+
+    if (secCheck.data?.status === "otp_required") {
+      if (typeof window !== "undefined") {
+        sessionStorage.setItem(
+          "otp_challenge",
+          JSON.stringify({
+            ...secCheck.data,
+            token,
+            user: response.data?.result,
+          })
+        );
+        window.location.href = "/verify-login";
       }
+      return { status: "otp_required" };
+    }
+
+    // Recognized device & location -> allow normal access
+    const authenticatedUser = secCheck.data?.user || response.data?.result;
+    if (authenticatedUser) {
+      login(authenticatedUser);
+    }
+    return { status: "authenticated", user: authenticatedUser };
+  };
+
+  const runDedupedSync = (firebaseuser) => {
+    if (syncPromiseRef.current) {
+      return syncPromiseRef.current;
+    }
+    const promise = syncAuthenticatedUser(firebaseuser).finally(() => {
+      syncPromiseRef.current = null;
+    });
+    syncPromiseRef.current = promise;
+    return promise;
+  };
+
+  const handlegooglesignin = async () => {
+    if (popupInFlightRef.current) {
+      return;
+    }
+    popupInFlightRef.current = true;
+    try {
+      const result = await signInWithPopup(auth, provider);
+      await runDedupedSync(result.user);
     } catch (error) {
       console.error("Google sign in error:", error);
+      toast.error(getReadableSignInError(error));
+    } finally {
+      popupInFlightRef.current = false;
     }
   };
 
@@ -112,50 +175,23 @@ export const UserProvider = ({ children }) => {
             return;
           }
 
-          const token = await firebaseuser.getIdToken();
-          const payload = {
-            email: firebaseuser.email,
-            name: firebaseuser.displayName,
-            image: firebaseuser.photoURL || "https://github.com/shadcn.png",
-          };
+          // Skip duplicate sync while interactive sign-in popup owns the flow or just synced
+          const authKey = firebaseuser.uid || firebaseuser.email || "authenticated";
+          const syncedRecently =
+            lastSyncedAuthRef.current.uid === authKey &&
+            Date.now() - lastSyncedAuthRef.current.timestamp < 5000;
 
-          const response = await axiosInstance.post("/user/login", payload, {
-            headers: {
-              Authorization: `Bearer ${token}`,
-            },
-          });
-
-          // Check security verification
-          const secCheck = await axiosInstance.post(
-            "/auth/login-security/check",
-            {},
-            {
-              headers: {
-                Authorization: `Bearer ${token}`,
-              },
-            }
-          );
-
-          if (secCheck.data?.status === "otp_required") {
-            if (typeof window !== "undefined") {
-              sessionStorage.setItem(
-                "otp_challenge",
-                JSON.stringify({
-                  ...secCheck.data,
-                  token,
-                  user: response.data?.result,
-                })
-              );
-              window.location.href = "/verify-login";
-            }
+          if (popupInFlightRef.current || syncedRecently) {
+            setLoading(false);
             return;
           }
 
-          if (secCheck.data?.user || response.data?.result) {
-            login(secCheck.data?.user || response.data?.result);
-          }
+          await runDedupedSync(firebaseuser);
         } catch (error) {
           console.error("Auth state synchronization error:", error);
+          if (!popupInFlightRef.current) {
+            toast.error(getReadableSignInError(error));
+          }
         }
       }
       setLoading(false);
@@ -189,9 +225,10 @@ export const UserProvider = ({ children }) => {
     }
   };
 
-  return (
-    <UserContext.Provider
-      value={{
+  return createElement(
+    UserContext.Provider,
+    {
+      value: {
         user,
         loading,
         login,
@@ -199,10 +236,9 @@ export const UserProvider = ({ children }) => {
         handlegooglesignin,
         refreshUser,
         completeOtpVerification,
-      }}
-    >
-      {children}
-    </UserContext.Provider>
+      },
+    },
+    children
   );
 };
 

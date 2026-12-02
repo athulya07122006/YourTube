@@ -2,6 +2,7 @@ import multer from "multer";
 import fs from "fs";
 import path from "path";
 import os from "os";
+import crypto from "crypto";
 
 // Configurable upload directory helper
 export const getUploadDirectory = () => {
@@ -14,6 +15,13 @@ export const getUploadDirectory = () => {
   return path.resolve("uploads");
 };
 
+export const generateUploadFilename = (originalname = "video.mp4") => {
+  const timestamp = new Date().toISOString().replace(/:/g, "-");
+  const uniqueId = crypto.randomUUID();
+  const sanitizedOriginalName = String(originalname).replace(/[^a-zA-Z0-9.-]/g, "_");
+  return `${timestamp}-${uniqueId}-${sanitizedOriginalName}`;
+};
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
     const uploadDir = getUploadDirectory();
@@ -23,9 +31,7 @@ const storage = multer.diskStorage({
     cb(null, uploadDir);
   },
   filename: (req, file, cb) => {
-    const timestamp = new Date().toISOString().replace(/:/g, "-");
-    const sanitizedOriginalName = file.originalname.replace(/[^a-zA-Z0-9.-]/g, "_");
-    cb(null, `${timestamp}-${sanitizedOriginalName}`);
+    cb(null, generateUploadFilename(file.originalname));
   },
 });
 
