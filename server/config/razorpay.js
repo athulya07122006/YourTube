@@ -69,7 +69,7 @@ export const checkStartupServicesConfig = async () => {
       await verifySMTPConnection();
     }
   } else {
-    console.log("⚠️  Email Provider: Not configured (Set RESEND_API_KEY on Render or SMTP_USER/SMTP_PASS locally)");
+    console.log("⚠️  Email Provider: Not configured (Set BREVO_API_KEY/BREVO_FROM_EMAIL on Render or SMTP_USER/SMTP_PASS locally)");
   }
   console.log("--------------------------------------------------");
 };

@@ -14,8 +14,14 @@ import { app } from "../index.js";
 import { connectDB, closeDB } from "../config/db.js";
 import User from "../Modals/Auth.js";
 import Video from "../Modals/video.js";
+import Payment from "../Modals/payment.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
-import { sendSubscriptionInvoiceEmail, sendSecurityOtpEmail } from "../services/mailer.js";
+import crypto from "crypto";
+import {
+  sendSubscriptionInvoiceEmail,
+  sendSecurityOtpEmail,
+  verifySMTPConnection,
+} from "../services/mailer.js";
 import { createAndSendOTPChallenge, resendOTP } from "../services/otpService.js";
 import { verifyOtp } from "../controllers/security.js";
 import { streamVideo } from "../services/storageService.js";
@@ -49,22 +55,23 @@ async function runProductionRecoveryTests() {
     });
 
     // -------------------------------------------------------------
-    // TEST 1: Resend HTTPS API Delivery (Success w/ PDF + Failure)
+    // TEST 1: Brevo HTTPS API Delivery (Success w/ PDF + Failure + Timeout)
     // -------------------------------------------------------------
-    console.log("👉 [1/5] Testing Resend HTTPS API email delivery & PDF attachments...");
+    console.log("👉 [1/10] Testing Brevo HTTPS API v3 email delivery & PDF attachments...");
     let capturedUrl = null;
     let capturedOptions = null;
 
-    process.env.RESEND_API_KEY = "re_test_key_recovery_123";
-    process.env.RESEND_FROM = "YourTube Test <billing@test.yourtube.app>";
+    process.env.BREVO_API_KEY = "xkeysib-test-key-recovery-123";
+    process.env.BREVO_FROM_EMAIL = "verified-sender@yourtube.app";
+    process.env.BREVO_FROM_NAME = "YourTube Verified";
 
     global.fetch = async (url, options) => {
       capturedUrl = url;
       capturedOptions = options;
       return {
         ok: true,
-        status: 200,
-        json: async () => ({ id: "email_resend_123" }),
+        status: 201,
+        json: async () => ({ messageId: "<brevo-msg-123@smtp-relay.mailin.fr>" }),
       };
     };
 
@@ -83,35 +90,105 @@ async function runProductionRecoveryTests() {
 
     const invoiceResult = await sendSubscriptionInvoiceEmail(fakePayment, testUser);
 
-    assert.strictEqual(invoiceResult.success, true, "Resend invoice email should succeed");
-    assert.strictEqual(capturedUrl, "https://api.resend.com/emails");
-    assert.strictEqual(capturedOptions.headers.Authorization, "Bearer re_test_key_recovery_123");
+    assert.strictEqual(invoiceResult.success, true, "Brevo invoice email should succeed");
+    assert.strictEqual(capturedUrl, "https://api.brevo.com/v3/smtp/email");
+    assert.strictEqual(capturedOptions.method, "POST");
+    assert.strictEqual(capturedOptions.headers["api-key"], "xkeysib-test-key-recovery-123");
+    assert.strictEqual(capturedOptions.headers["Content-Type"], "application/json");
 
     const parsedBody = JSON.parse(capturedOptions.body);
-    assert.strictEqual(parsedBody.from, "YourTube Test <billing@test.yourtube.app>");
-    assert.deepStrictEqual(parsedBody.to, [testUser.email]);
-    assert(Array.isArray(parsedBody.attachments) && parsedBody.attachments.length === 1);
-    assert.strictEqual(parsedBody.attachments[0].filename, "YourTube_Invoice_pay_test_001.pdf");
-    assert(typeof parsedBody.attachments[0].content === "string" && parsedBody.attachments[0].content.length > 20);
+    assert.deepStrictEqual(parsedBody.sender, {
+      email: "verified-sender@yourtube.app",
+      name: "YourTube Verified",
+    });
+    assert.deepStrictEqual(parsedBody.to, [{ email: testUser.email }]);
+    assert(parsedBody.htmlContent.includes("Gold"), "HTML invoice body must be preserved");
+    assert(Array.isArray(parsedBody.attachment) && parsedBody.attachment.length === 1);
+    assert.strictEqual(parsedBody.attachment[0].name, "YourTube_Invoice_pay_test_001.pdf");
+    const decodedPdf = Buffer.from(parsedBody.attachment[0].content, "base64").toString("utf8");
+    assert(decodedPdf.startsWith("%PDF"), "Base64 PDF attachment must decode cleanly to a valid %PDF document");
 
+    // Verify OTP recipient resolution via Brevo HTTPS API
+    const otpSuccessChallenge = await createAndSendOTPChallenge({
+      user: testUser,
+      deviceMetadata: { deviceName: "Brevo Browser", city: "Kochi", state: "KL", country: "India" },
+    });
+    assert.strictEqual(otpSuccessChallenge.emailSent, true);
+    const otpBody = JSON.parse(capturedOptions.body);
+    assert.deepStrictEqual(otpBody.to, [{ email: testUser.email }], "OTP email must target authenticated user's email");
+
+    // Verify E2E payment confirmation + manual resend recipient resolution via Brevo
+    const buyerUser = await User.create({
+      email: "invoice.buyer@example.com",
+      name: "Invoice Buyer",
+      channelname: "Buyer Channel",
+      plan: "free",
+    });
+    process.env.RAZORPAY_KEY_ID = "rzp_test_mockkey123456";
+    process.env.RAZORPAY_KEY_SECRET = "mock_secret_key_abcdef123456";
+    const orderRes = await request(app)
+      .post("/payment/create-order")
+      .set("Authorization", `Bearer test-token-${buyerUser.email}`)
+      .send({ planId: "silver" });
+    assert.strictEqual(orderRes.status, 200);
+    const payId = "pay_brevo_buyer_001";
+    const sig = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${orderRes.body.orderId}|${payId}`)
+      .digest("hex");
+
+    const verifyPayRes = await request(app)
+      .post("/payment/verify")
+      .set("Authorization", `Bearer test-token-${buyerUser.email}`)
+      .send({
+        razorpay_order_id: orderRes.body.orderId,
+        razorpay_payment_id: payId,
+        razorpay_signature: sig,
+      });
+    assert.strictEqual(verifyPayRes.status, 200);
+    assert.strictEqual(verifyPayRes.body.emailSent, true);
+    const paymentSentBody = JSON.parse(capturedOptions.body);
+    assert.deepStrictEqual(paymentSentBody.to, [{ email: "invoice.buyer@example.com" }]);
+    assert(paymentSentBody.attachment?.[0]?.name.includes(payId));
+
+    const paidDoc = await Payment.findOne({ razorpayOrderId: orderRes.body.orderId });
+    const manualResendRes = await request(app)
+      .post(`/payment/${paidDoc._id}/resend-email`)
+      .set("Authorization", `Bearer test-token-${buyerUser.email}`);
+    assert.strictEqual(manualResendRes.status, 200);
+    assert.strictEqual(manualResendRes.body.recipientEmail, "invoice.buyer@example.com");
+    await Payment.deleteMany({ user: buyerUser._id });
+    await User.deleteOne({ _id: buyerUser._id });
+
+    // Rejection & timeout error handling
     global.fetch = async () => ({
       ok: false,
-      status: 500,
-      json: async () => ({ message: "Resend upstream rejection" }),
+      status: 400,
+      json: async () => ({ code: "invalid_parameter", message: "Sender not verified" }),
     });
 
     const failedOtpEmail = await sendSecurityOtpEmail({
-      to: testUser.email,
+      toEmail: testUser.email,
       userName: testUser.name,
       otp: "123456",
     });
-    assert.strictEqual(failedOtpEmail.success, false, "Rejected Resend API call must return success: false");
-    console.log("   ✅ Resend HTTPS API dispatch, PDF attachment encoding, and rejection handling verified.");
+    assert.strictEqual(failedOtpEmail.success, false, "Rejected Brevo API call must return success: false");
+
+    global.fetch = async () => {
+      throw new Error("The operation was aborted due to timeout");
+    };
+    const timeoutOtpEmail = await sendSecurityOtpEmail({
+      toEmail: testUser.email,
+      userName: testUser.name,
+      otp: "123456",
+    });
+    assert.strictEqual(timeoutOtpEmail.success, false, "Timed-out Brevo API call must return success: false");
+    console.log("   ✅ Brevo HTTPS API v3 dispatch, recipient resolution, PDF Base64 encoding & rejection handling verified.");
 
     // -------------------------------------------------------------
-    // TEST 2: OTP Challenge & Resend Never Falsely Report Sent
+    // TEST 2: OTP Challenge Failure Reporting & Production SMTP Guard
     // -------------------------------------------------------------
-    console.log("\n👉 [2/5] Testing OTP delivery failure reporting...");
+    console.log("\n👉 [2/10] Testing OTP delivery failure reporting & Render SMTP disablement...");
     const challengeRes = await createAndSendOTPChallenge({
       user: testUser,
       deviceMetadata: { deviceName: "Test Browser", city: "Mumbai", state: "MH", country: "India" },
@@ -125,11 +202,37 @@ async function runProductionRecoveryTests() {
     assert.strictEqual(resendFailed.success, false, "resendOTP must fail when provider rejects delivery");
     assert.strictEqual(resendFailed.deliveryFailed, true);
     assert.strictEqual(resendFailed.error, "Unable to send the OTP right now. Please try again later.");
-    console.log("   ✅ OTP creation and resend never falsely claim code delivery on provider failure.");
 
-    delete process.env.RESEND_API_KEY;
-    delete process.env.RESEND_FROM;
+    // Production guard: must NEVER attempt Gmail SMTP when BREVO_API_KEY is missing in production
+    delete process.env.BREVO_API_KEY;
+    delete process.env.BREVO_FROM_EMAIL;
+    delete process.env.BREVO_FROM_NAME;
+    const savedSmtpUser = process.env.SMTP_USER;
+    const savedSmtpPass = process.env.SMTP_PASS;
+    process.env.SMTP_USER = "local.dev@gmail.com";
+    process.env.SMTP_PASS = "local_app_password";
+    const savedNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const prodVerify = await verifySMTPConnection();
+      assert.strictEqual(prodVerify.verified, false, "Production without BREVO_API_KEY must not verify SMTP");
+      const prodOtpSend = await sendSecurityOtpEmail({
+        toEmail: testUser.email,
+        userName: testUser.name,
+        otp: "654321",
+      });
+      assert.strictEqual(prodOtpSend.success, false);
+      assert.strictEqual(prodOtpSend.status, "not_configured");
+    } finally {
+      process.env.NODE_ENV = savedNodeEnv;
+      if (savedSmtpUser !== undefined) process.env.SMTP_USER = savedSmtpUser;
+      else delete process.env.SMTP_USER;
+      if (savedSmtpPass !== undefined) process.env.SMTP_PASS = savedSmtpPass;
+      else delete process.env.SMTP_PASS;
+    }
+
     global.fetch = originalFetch;
+    console.log("   ✅ OTP delivery failure honesty and production Gmail SMTP disablement verified.");
 
     // -------------------------------------------------------------
     // TEST 3: Invalid Firebase Token Returns 401 (Not 500)

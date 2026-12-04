@@ -31,35 +31,52 @@ export const getSanitizedFromAddress = () => {
 };
 
 /**
- * Checks whether Resend HTTPS transactional email API key is configured.
+ * Extracts a bare email address from either "Name <email>" or "email".
  */
-export const isResendConfigured = () => {
-  return Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim());
+const extractBareEmail = (value = "") => {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return "";
+  const match = trimmed.match(/<([^>]+)>/);
+  const candidate = match ? match[1].trim() : trimmed;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate) ? candidate : "";
 };
 
 /**
- * Returns a valid From address for Resend HTTPS API without exposing secrets.
+ * Checks whether Brevo Transactional Email API key is configured.
  */
-export const getResendFromAddress = () => {
-  const explicitResendFrom = process.env.RESEND_FROM ? process.env.RESEND_FROM.trim() : "";
-  if (explicitResendFrom) {
-    return explicitResendFrom;
-  }
+export const isBrevoConfigured = () => {
+  return Boolean(process.env.BREVO_API_KEY && process.env.BREVO_API_KEY.trim());
+};
 
-  const rawFrom = process.env.EMAIL_FROM ? process.env.EMAIL_FROM.trim() : "";
-  // Gmail addresses cannot be used as Resend From unless verified as a custom domain
-  if (rawFrom && !/@gmail\.com\b/i.test(rawFrom)) {
-    return rawFrom;
-  }
+/**
+ * Resolves the verified Brevo sender identity from BREVO_FROM_EMAIL / BREVO_FROM_NAME.
+ * Never falls back to any restricted third-party sandbox address.
+ */
+export const getBrevoSender = () => {
+  const email =
+    extractBareEmail(process.env.BREVO_FROM_EMAIL) ||
+    extractBareEmail(process.env.EMAIL_FROM) ||
+    extractBareEmail(process.env.SMTP_USER);
 
-  return "YourTube <onboarding@resend.dev>";
+  const rawName = process.env.BREVO_FROM_NAME ? process.env.BREVO_FROM_NAME.trim() : "";
+  const name = rawName || "YourTube";
+
+  return { email, name };
+};
+
+/**
+ * Returns true when running in production or on Render where outbound SMTP is blocked.
+ */
+const isProductionMailRuntime = () => {
+  return process.env.NODE_ENV === "production" || process.env.RENDER === "true";
 };
 
 /**
  * Safe startup diagnostics: logs status of email configuration keys without printing secrets.
  */
 export const logSMTPDiagnostics = () => {
-  const resendConfigured = isResendConfigured();
+  const brevoConfigured = isBrevoConfigured();
+  const brevoSender = getBrevoSender();
   const host = process.env.SMTP_HOST || "smtp.gmail.com";
   const port = process.env.SMTP_PORT || "465";
   const secure = process.env.SMTP_SECURE !== undefined ? process.env.SMTP_SECURE : (port === "465" ? "true" : "false");
@@ -71,16 +88,17 @@ export const logSMTPDiagnostics = () => {
   console.log("--------------------------------------------------");
   console.log("  YOURTUBE EMAIL CONFIGURATION DIAGNOSTICS");
   console.log("--------------------------------------------------");
-  console.log(`  RESEND_API_KEY: ${resendConfigured ? "[PRESENT] (Protected, HTTPS API port 443 active)" : "Not set (using SMTP / test fallback)"}`);
-  if (resendConfigured) {
-    console.log(`  RESEND_FROM:    ${getResendFromAddress()}`);
+  console.log(`  BREVO_API_KEY:    ${brevoConfigured ? "[PRESENT] (Protected, HTTPS API port 443 active)" : "Not set"}`);
+  if (brevoConfigured) {
+    console.log(`  BREVO_FROM_EMAIL: ${brevoSender.email || "MISSING (Set BREVO_FROM_EMAIL)"}`);
+    console.log(`  BREVO_FROM_NAME:  ${brevoSender.name}`);
   }
-  console.log(`  SMTP_HOST:    ${host} (Detected)`);
-  console.log(`  SMTP_PORT:    ${port} (Detected)`);
-  console.log(`  SMTP_SECURE:  ${secure} (Detected)`);
-  console.log(`  SMTP_USER:    ${user ? `${user} (Detected)` : "MISSING (Not set in server/.env)"}`);
-  console.log(`  SMTP_PASS:    ${pass ? `[PRESENT - length: ${pass.length} chars (${cleanedPass.length} without spaces)] (Protected, never printed)` : "MISSING (Not set in server/.env)"}`);
-  console.log(`  EMAIL_FROM:   ${from ? `${from} (Detected)` : "Not explicitly set (will default to authenticated sender)"}`);
+  console.log(`  SMTP_HOST:        ${host} (Detected)`);
+  console.log(`  SMTP_PORT:        ${port} (Detected)`);
+  console.log(`  SMTP_SECURE:      ${secure} (Detected)`);
+  console.log(`  SMTP_USER:        ${user ? `${user} (Detected)` : "MISSING (Not set in server/.env)"}`);
+  console.log(`  SMTP_PASS:        ${pass ? `[PRESENT - length: ${pass.length} chars (${cleanedPass.length} without spaces)] (Protected, never printed)` : "MISSING (Not set in server/.env)"}`);
+  console.log(`  EMAIL_FROM:       ${from ? `${from} (Detected)` : "Not explicitly set (will default to authenticated sender)"}`);
   console.log("--------------------------------------------------");
 };
 
@@ -102,37 +120,72 @@ export const isSMTPConfigured = () => {
 };
 
 /**
- * Checks whether any real email provider (Resend HTTPS API or SMTP) is configured.
+ * Checks whether an active email provider is configured for the current runtime.
+ * In production/Render, only Brevo HTTPS API is permitted (Gmail SMTP is disabled).
  */
 export const isEmailConfigured = () => {
-  return isResendConfigured() || isSMTPConfigured();
+  if (isBrevoConfigured()) {
+    return Boolean(getBrevoSender().email);
+  }
+  if (isProductionMailRuntime()) {
+    return false;
+  }
+  return isSMTPConfigured();
 };
 
 /**
- * Dispatches transactional email over HTTPS via Resend API (works reliably on Render Free).
+ * Dispatches transactional email over HTTPS via Brevo Transactional Email API v3.
  */
-export const sendViaResend = async ({ to, subject, html, text, attachments = [] }) => {
-  const apiKey = process.env.RESEND_API_KEY ? process.env.RESEND_API_KEY.trim() : "";
+export const sendViaBrevo = async ({ to, subject, html, text, attachments = [] }) => {
+  const apiKey = process.env.BREVO_API_KEY ? process.env.BREVO_API_KEY.trim() : "";
   if (!apiKey) {
     return {
       success: false,
       configured: false,
-      provider: "resend",
-      error: "RESEND_API_KEY is not configured.",
+      provider: "brevo",
+      status: "not_configured",
+      error: "BREVO_API_KEY is not configured.",
     };
   }
 
-  const from = getResendFromAddress();
+  const sender = getBrevoSender();
+  if (!sender.email) {
+    return {
+      success: false,
+      configured: false,
+      provider: "brevo",
+      status: "not_configured",
+      error: "BREVO_FROM_EMAIL is not configured with a valid verified sender email.",
+    };
+  }
+
+  const recipients = (Array.isArray(to) ? to : [to])
+    .filter(Boolean)
+    .map((entry) => (typeof entry === "string" ? { email: entry.trim() } : entry));
+
+  if (recipients.length === 0) {
+    return {
+      success: false,
+      configured: true,
+      provider: "brevo",
+      status: "failed",
+      error: "Recipient email is missing.",
+    };
+  }
+
   const payload = {
-    from,
-    to: Array.isArray(to) ? to : [to],
+    sender: {
+      email: sender.email,
+      name: sender.name,
+    },
+    to: recipients,
     subject,
-    html,
-    ...(text ? { text } : {}),
+    htmlContent: html,
+    ...(text ? { textContent: text } : {}),
     ...(attachments.length > 0
       ? {
-          attachments: attachments.map((att) => ({
-            filename: att.filename,
+          attachment: attachments.map((att) => ({
+            name: att.filename,
             content: Buffer.isBuffer(att.content)
               ? att.content.toString("base64")
               : Buffer.from(att.content).toString("base64"),
@@ -142,55 +195,71 @@ export const sendViaResend = async ({ to, subject, html, text, attachments = [] 
   };
 
   try {
-    const response = await fetch("https://api.resend.com/emails", {
+    const response = await fetch("https://api.brevo.com/v3/smtp/email", {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        "api-key": apiKey,
         "Content-Type": "application/json",
+        Accept: "application/json",
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(15000),
     });
 
     const data = await response.json().catch(() => ({}));
-    if (!response.ok || !data?.id) {
-      const errDetail = data?.message || data?.name || `HTTP ${response.status}`;
-      console.error(`[Mailer] ❌ Resend HTTPS API error (${response.status}): ${errDetail}`);
+    const messageId = data?.messageId || (Array.isArray(data?.messageIds) ? data.messageIds[0] : null);
+
+    if (!response.ok || !messageId) {
+      const errDetail = data?.message || data?.code || `HTTP ${response.status}`;
+      console.error(`[Mailer] ❌ Brevo HTTPS API error (${response.status}): ${errDetail}`);
       return {
         success: false,
         configured: true,
-        provider: "resend",
+        provider: "brevo",
+        status: "failed",
         statusCode: response.status,
-        error: `Resend API rejected delivery: ${errDetail}`,
+        error: `Brevo API rejected delivery: ${errDetail}`,
       };
     }
 
-    console.log(`[Mailer] ✅ Email accepted by Resend HTTPS API for ${to}. Message ID: ${data.id}`);
+    console.log(`[Mailer] ✅ Email accepted by Brevo HTTPS API for ${recipients.map((r) => r.email).join(", ")}. Message ID: ${messageId}`);
     return {
       success: true,
       configured: true,
-      provider: "resend",
-      messageId: data.id,
-      providerResponse: `Resend Accepted (${data.id})`,
+      provider: "brevo",
+      messageId,
+      providerResponse: `Brevo Accepted (${messageId})`,
     };
   } catch (err) {
-    console.error(`[Mailer] ❌ Resend HTTPS API request failed: ${err.message}`);
+    console.error(`[Mailer] ❌ Brevo HTTPS API request failed: ${err.message}`);
     return {
       success: false,
       configured: true,
-      provider: "resend",
+      provider: "brevo",
+      status: "failed",
       error: err.message,
     };
   }
 };
 
 /**
- * Unified email dispatcher: uses Resend HTTPS API when RESEND_API_KEY is set,
- * otherwise falls back to Nodemailer (Gmail SMTP in dev, Ethereal/stream in test).
+ * Unified email dispatcher:
+ * - Uses Brevo HTTPS API whenever BREVO_API_KEY is configured.
+ * - Never attempts Gmail SMTP in production / Render runtime (outbound SMTP ports are blocked).
+ * - Uses local Gmail SMTP (Nodemailer) in local development or Ethereal in test mode.
  */
 const dispatchTransactionalEmail = async ({ to, subject, html, text, attachments = [] }) => {
-  if (isResendConfigured()) {
-    return await sendViaResend({ to, subject, html, text, attachments });
+  if (isBrevoConfigured()) {
+    return await sendViaBrevo({ to, subject, html, text, attachments });
+  }
+
+  if (isProductionMailRuntime()) {
+    return {
+      success: false,
+      configured: false,
+      status: "not_configured",
+      error: "Brevo transactional email is not configured (set BREVO_API_KEY and BREVO_FROM_EMAIL in production).",
+    };
   }
 
   const transportInfo = await getMailerTransport();
@@ -199,7 +268,7 @@ const dispatchTransactionalEmail = async ({ to, subject, html, text, attachments
       success: false,
       configured: false,
       status: "not_configured",
-      error: "Email provider is not configured (set RESEND_API_KEY or SMTP credentials).",
+      error: "Email provider is not configured (set BREVO_API_KEY/BREVO_FROM_EMAIL or local SMTP credentials).",
     };
   }
 
@@ -363,14 +432,35 @@ export const getMailerTransport = async () => {
  */
 export const verifySMTPConnection = async () => {
   try {
-    if (isResendConfigured()) {
-      console.log(`[Mailer] ✅ Email delivery configured via Resend HTTPS API (from: ${getResendFromAddress()})`);
+    if (isBrevoConfigured()) {
+      const sender = getBrevoSender();
+      if (!sender.email) {
+        console.warn("[Mailer] ⚠️ BREVO_API_KEY is set, but BREVO_FROM_EMAIL is missing.");
+        return {
+          verified: false,
+          isTest: false,
+          configured: false,
+          provider: "brevo",
+          error: "BREVO_FROM_EMAIL is not configured.",
+        };
+      }
+      console.log(`[Mailer] ✅ Email delivery configured via Brevo HTTPS API (from: "${sender.name}" <${sender.email}>)`);
       return {
         verified: true,
         isTest: false,
         configured: true,
-        provider: "resend",
-        user: getResendFromAddress(),
+        provider: "brevo",
+        user: sender.email,
+      };
+    }
+
+    if (isProductionMailRuntime()) {
+      console.warn("[Mailer] ⚠️ Brevo HTTPS API not configured in production (set BREVO_API_KEY and BREVO_FROM_EMAIL; Gmail SMTP is disabled in Render production).");
+      return {
+        verified: false,
+        isTest: false,
+        configured: false,
+        error: "BREVO_API_KEY is not configured in production.",
       };
     }
 
@@ -386,7 +476,7 @@ export const verifySMTPConnection = async () => {
           message: "Using Ethereal mock account for automated test mode.",
         };
       }
-      console.warn("[Mailer] ⚠️ Email provider not configured (set RESEND_API_KEY for production or SMTP_USER/SMTP_PASS for local dev).");
+      console.warn("[Mailer] ⚠️ Email provider not configured (set BREVO_API_KEY/BREVO_FROM_EMAIL for production or SMTP_USER/SMTP_PASS locally).");
       return {
         verified: false,
         isTest: false,
@@ -439,14 +529,14 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
 
     console.log(`[Mailer] Step 1/4: Recipient email resolved from database: ${toEmail} (User ID: ${user._id})`);
 
-    // 2. Check if email provider (Resend HTTPS API or SMTP, or test mock) is available
+    // 2. Check if email provider (Brevo HTTPS API or local SMTP / test mock) is available
     if (!isEmailConfigured() && process.env.NODE_ENV !== "test") {
       console.warn(`[Mailer] ⚠️ Email provider not configured. Real email delivery skipped for recipient: ${toEmail}`);
       return {
         success: false,
         configured: false,
         status: "not_configured",
-        error: "Email provider is not configured (set RESEND_API_KEY or SMTP credentials).",
+        error: "Email provider is not configured (set BREVO_API_KEY/BREVO_FROM_EMAIL or local SMTP credentials).",
         recipientEmail: toEmail,
       };
     }
@@ -586,7 +676,7 @@ export const sendSubscriptionInvoiceEmail = async (payment, user) => {
       </html>
     `;
 
-    // 6. Dispatch via Resend HTTPS API (if RESEND_API_KEY is set) or Nodemailer SMTP
+    // 6. Dispatch via Brevo HTTPS API (when BREVO_API_KEY is set) or local Nodemailer SMTP
     console.log(`[Mailer] Step 3/4: Dispatching subscription invoice email to ${toEmail}...`);
     const dispatchResult = await dispatchTransactionalEmail({
       to: toEmail,
@@ -649,11 +739,12 @@ export const sendDiagnosticTestEmail = async (recipientEmail) => {
       };
     }
 
-    const activeProvider = isResendConfigured()
-      ? "Resend HTTPS API"
+    const brevoSender = getBrevoSender();
+    const activeProvider = isBrevoConfigured()
+      ? "Brevo HTTPS API"
       : `${process.env.SMTP_HOST || "smtp.gmail.com"}:${process.env.SMTP_PORT || "465"}`;
-    const activeSender = isResendConfigured()
-      ? getResendFromAddress()
+    const activeSender = isBrevoConfigured()
+      ? `"${brevoSender.name}" <${brevoSender.email}>`
       : getSanitizedFromAddress();
 
     const dispatchResult = await dispatchTransactionalEmail({
