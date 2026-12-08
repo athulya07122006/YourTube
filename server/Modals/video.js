@@ -66,6 +66,16 @@ const videochema = new mongoose.Schema(
     storageKey: {
       type: String,
     },
+    status: {
+      type: String,
+      enum: ["active", "deleting"],
+      default: "active",
+      index: true,
+    },
+    deletingAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,

@@ -342,16 +342,34 @@ export const translatecomment = async (req, res) => {
       fromCache: translationResult.fromCache,
     });
   } catch (error) {
-    console.error("Translation error:", error.message);
+    console.error("Translation error:", error.internalMessage || error.message);
     if (error.isConfigError) {
       return res.status(503).json({
-        message: error.message,
+        message: "Translation service is currently unavailable. Please try again later.",
         code: "TRANSLATION_UNCONFIGURED",
       });
     }
-    return res.status(500).json({
+    if (error.statusCode === 503) {
+      return res.status(503).json({
+        message: "Translation service is temporarily unavailable. Please try again later.",
+        code: error.code || "TRANSLATION_RETRYABLE",
+      });
+    }
+    if (error.isRateLimit || error.statusCode === 429) {
+      return res.status(429).json({
+        message: "Translation service is busy right now. Please try again in a moment.",
+        code: "TRANSLATION_RATE_LIMITED",
+      });
+    }
+    if (error.isTimeout || error.statusCode === 504) {
+      return res.status(504).json({
+        message: "Translation request timed out. Please try again.",
+        code: "TRANSLATION_TIMEOUT",
+      });
+    }
+    return res.status(502).json({
       message: "Translation failed. Please try again later.",
-      details: error.message,
+      code: "TRANSLATION_FAILED",
     });
   }
 };

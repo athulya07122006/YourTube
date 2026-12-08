@@ -55,6 +55,13 @@ export const getR2Client = () => {
 };
 
 /**
+ * Allows unit/integration tests to inject or reset a mock S3Client instance for R2.
+ */
+export const setR2ClientForTesting = (client = null) => {
+  s3ClientInstance = client;
+};
+
+/**
  * Resolves local uploads directory based on environment.
  */
 export const getUploadDirectory = () => {
@@ -445,14 +452,276 @@ export const streamDownload = async (req, res, videoRecord, downloadFilename) =>
   return stream.pipe(res);
 };
 
+/**
+ * Validates that targetPath resolves strictly inside baseDir (anti-path-traversal guard).
+ */
+export const isPathInsideBase = (targetPath, baseDir) => {
+  if (!targetPath || !baseDir) return false;
+  if (String(targetPath).includes("\0")) return false;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  if (resolvedTarget === resolvedBase) return false;
+  const relative = path.relative(resolvedBase, resolvedTarget);
+  return Boolean(relative) && !relative.startsWith("..") && !path.isAbsolute(relative);
+};
+
+/**
+ * Resolves only safe, strictly bounded local filesystem paths for a video record.
+ * Rejects traversal payloads (e.g. "../", null bytes, or arbitrary absolute paths outside uploads).
+ */
+export const resolveSafeLocalVideoPaths = (videoRecord) => {
+  const allowedBases = Array.from(
+    new Set([path.resolve(getUploadDirectory()), path.resolve("uploads")])
+  );
+  const safePaths = new Set();
+  let traversalBlocked = false;
+
+  const tryAddCandidate = (candidatePath) => {
+    if (!candidatePath || typeof candidatePath !== "string") return;
+    if (candidatePath.includes("\0") || candidatePath.startsWith("r2://")) return;
+
+    const normalized = candidatePath.replace(/\\/g, "/").trim();
+    if (!normalized) return;
+
+    // Explicit traversal segment check
+    if (normalized.split("/").includes("..")) {
+      traversalBlocked = true;
+      return;
+    }
+
+    let matchedSafeBase = false;
+    for (const baseDir of allowedBases) {
+      // 1. Direct resolution check (if already relative/absolute inside baseDir)
+      const directResolved = path.resolve(candidatePath);
+      if (isPathInsideBase(directResolved, baseDir)) {
+        safePaths.add(directResolved);
+        matchedSafeBase = true;
+      }
+
+      // 2. Map stored "uploads/<filename>" paths into active upload directory (e.g. UPLOAD_DIR)
+      if (/^uploads\/[^/]+$/i.test(normalized)) {
+        const stripped = normalized.replace(/^uploads\//i, "");
+        const mapped = path.resolve(baseDir, stripped);
+        if (isPathInsideBase(mapped, baseDir)) {
+          safePaths.add(mapped);
+          matchedSafeBase = true;
+        }
+      }
+    }
+
+    if (!matchedSafeBase) {
+      traversalBlocked = true;
+    }
+  };
+
+  tryAddCandidate(videoRecord?.filepath);
+  tryAddCandidate(videoRecord?.storageKey);
+
+  // Validate filename separately: must be a plain basename with no directory separators
+  if (videoRecord?.filename && typeof videoRecord.filename === "string") {
+    const rawFilename = videoRecord.filename.trim();
+    if (
+      rawFilename &&
+      !rawFilename.includes("\0") &&
+      !rawFilename.includes("/") &&
+      !rawFilename.includes("\\") &&
+      !rawFilename.includes("..") &&
+      path.basename(rawFilename) === rawFilename
+    ) {
+      for (const baseDir of allowedBases) {
+        const joined = path.resolve(baseDir, rawFilename);
+        if (isPathInsideBase(joined, baseDir)) {
+          safePaths.add(joined);
+        }
+      }
+    } else if (rawFilename) {
+      traversalBlocked = true;
+    }
+  }
+
+  return {
+    safePaths: Array.from(safePaths),
+    traversalBlocked,
+  };
+};
+
+/**
+ * Safely deletes a local video file from the uploads directory.
+ * Missing files (ENOENT) are treated idempotently as already deleted.
+ */
+export const deleteLocalVideoFile = async (videoRecord) => {
+  const { safePaths, traversalBlocked } = resolveSafeLocalVideoPaths(videoRecord);
+  if (traversalBlocked && safePaths.length === 0) {
+    console.warn(
+      `[Storage] Blocked unsafe local file deletion path for video ${videoRecord?._id || "unknown"}.`
+    );
+  }
+
+  let deletedCount = 0;
+  for (const filePath of safePaths) {
+    try {
+      await fs.promises.unlink(filePath);
+      deletedCount += 1;
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  return {
+    storageType: "local",
+    deleted: deletedCount > 0,
+    missing: deletedCount === 0,
+    traversalBlocked,
+  };
+};
+
+/**
+ * Builds normalized shared-storage reference clauses so sibling video documents referencing
+ * the same R2 key (with/without r2://) or local file (slash/backslash/filename) protect storage.
+ */
+export const buildSharedStorageReferenceClauses = (videoRecord) => {
+  const clauses = [];
+  if (!videoRecord) return clauses;
+
+  const isR2 = Boolean(
+    videoRecord.filepath?.startsWith("r2://") || videoRecord.storageType === "r2"
+  );
+
+  if (isR2) {
+    const rawKeys = [
+      videoRecord.storageKey,
+      videoRecord.filepath?.replace(/^r2:\/\//i, ""),
+    ]
+      .map((val) =>
+        typeof val === "string"
+          ? val.replace(/\\/g, "/").replace(/^\/+/, "").trim()
+          : ""
+      )
+      .filter(Boolean);
+
+    const uniqueKeys = Array.from(new Set(rawKeys));
+    for (const key of uniqueKeys) {
+      clauses.push(
+        { storageKey: key },
+        { storageKey: `r2://${key}` },
+        { filepath: `r2://${key}` },
+        { filepath: key }
+      );
+    }
+    return clauses;
+  }
+
+  // Local storage normalization (/ vs \, ./ prefix, and safe filename within local docs)
+  const localCandidates = [videoRecord.storageKey, videoRecord.filepath]
+    .map((val) =>
+      typeof val === "string"
+        ? val.replace(/\\/g, "/").replace(/^\.\//, "").trim()
+        : ""
+    )
+    .filter((val) => Boolean(val) && !val.startsWith("r2://"));
+
+  const localOr = [];
+  for (const normPath of Array.from(new Set(localCandidates))) {
+    const winPath = normPath.replace(/\//g, "\\");
+    localOr.push(
+      { storageKey: normPath },
+      { storageKey: winPath },
+      { filepath: normPath },
+      { filepath: winPath }
+    );
+    const basename = path.posix.basename(normPath);
+    if (basename && basename !== "." && basename !== "..") {
+      localOr.push(
+        { filepath: `uploads/${basename}` },
+        { filepath: `uploads\\${basename}` },
+        { storageKey: `uploads/${basename}` },
+        { storageKey: `uploads\\${basename}` }
+      );
+    }
+  }
+
+  if (
+    videoRecord.filename &&
+    typeof videoRecord.filename === "string" &&
+    !videoRecord.filename.includes("/") &&
+    !videoRecord.filename.includes("\\") &&
+    !videoRecord.filename.includes("..")
+  ) {
+    localOr.push({ filename: videoRecord.filename.trim() });
+  }
+
+  if (localOr.length > 0) {
+    clauses.push({
+      $and: [
+        { storageType: { $ne: "r2" } },
+        { filepath: { $not: /^r2:\/\//i } },
+        { $or: localOr },
+      ],
+    });
+  }
+
+  return clauses;
+};
+
+/**
+ * Deletes the underlying media object for a video (Cloudflare R2 or Local disk).
+ * Treats already-missing objects (NoSuchKey / NotFound / ENOENT) as non-fatal.
+ */
+export const deleteVideoStorageObject = async (videoRecord) => {
+  if (!videoRecord) {
+    return { deleted: false, missing: true };
+  }
+
+  const isR2 = Boolean(
+    videoRecord.filepath?.startsWith("r2://") || videoRecord.storageType === "r2"
+  );
+
+  if (isR2) {
+    const rawKey = videoRecord.storageKey || videoRecord.filepath?.replace(/^r2:\/\//, "");
+    const key = typeof rawKey === "string" ? rawKey.trim() : "";
+
+    if (!key || key.includes("..") || key.startsWith("/")) {
+      return { storageType: "r2", deleted: false, missing: true };
+    }
+
+    if (!isR2Configured()) {
+      if (process.env.STORAGE_DRIVER === "r2") {
+        throw new Error("Cloudflare R2 storage is not configured.");
+      }
+      return { storageType: "r2", deleted: false, missing: true };
+    }
+
+    try {
+      const deleted = await deleteR2Object(key);
+      return { storageType: "r2", key, deleted: Boolean(deleted), missing: !deleted };
+    } catch (err) {
+      if (isR2NotFoundError(err)) {
+        return { storageType: "r2", key, deleted: false, missing: true };
+      }
+      throw err;
+    }
+  }
+
+  return await deleteLocalVideoFile(videoRecord);
+};
+
 export default {
   isR2Configured,
   isR2NotFoundError,
   getStorageDriver,
   getR2Client,
+  setR2ClientForTesting,
   getUploadDirectory,
   uploadVideoFile,
   deleteR2Object,
+  deleteLocalVideoFile,
+  deleteVideoStorageObject,
+  buildSharedStorageReferenceClauses,
+  isPathInsideBase,
+  resolveSafeLocalVideoPaths,
   streamVideo,
   streamDownload,
 };

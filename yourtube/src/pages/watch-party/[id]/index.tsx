@@ -1266,14 +1266,26 @@ export default function WatchPartyRoomPage() {
     );
   }
 
-  if (error || !party) {
+  const isPartyEndedOrMissingVideo = Boolean(
+    party && (party.status === "ended" || !party.video)
+  );
+
+  if (error || !party || isPartyEndedOrMissingVideo) {
+    const unavailableMessage =
+      error ||
+      (party?.status === "ended"
+        ? "This Watch Party session has ended."
+        : party && !party.video
+        ? "This Watch Party is unavailable because its video was removed."
+        : "This party has ended or does not exist.");
+
     return (
       <div className="min-h-screen bg-background text-foreground flex items-center justify-center p-4">
         <div className="max-w-md w-full text-center space-y-4 bg-card border border-border p-8 rounded-2xl shadow-xl">
           <AlertCircle className="w-12 h-12 text-red-500 mx-auto" />
           <h2 className="text-xl font-bold">Watch Party Unavailable</h2>
           <p className="text-sm text-muted-foreground">
-            {error || "This party has ended or does not exist."}
+            {unavailableMessage}
           </p>
           <Button asChild className="bg-red-600 hover:bg-red-700 text-white rounded-xl">
             <Link href="/">Back to Home</Link>

@@ -16,6 +16,9 @@ const testSuites = [
   "storage-dual-mode.test.js",
   "otp-verification-enhanced.test.js",
   "production-recovery.test.js",
+  "translation-fallback.test.js",
+  "video-deletion.test.js",
+  "uploads-deletion-guard.test.js",
 ];
 
 async function runSuite(suiteFile) {

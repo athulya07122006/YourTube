@@ -13,12 +13,14 @@ import {
   Loader2,
   CheckCircle,
   Users,
+  Trash2,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import { useUser } from "@/lib/AuthContext";
 import axiosInstance from "@/lib/axiosinstance";
 import { toast } from "sonner";
 import { useRouter } from "next/router";
+import DeleteVideoDialog from "./DeleteVideoDialog";
 import {
   Dialog,
   DialogContent,
@@ -47,6 +49,8 @@ const VideoInfo = ({ video }: any) => {
   const [isDownloading, setIsDownloading] = useState(false);
   const [isUpgradeModalOpen, setIsUpgradeModalOpen] = useState(false);
   const [isCreatingParty, setIsCreatingParty] = useState(false);
+  const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
+  const [isDeletingVideo, setIsDeletingVideo] = useState(false);
 
   // Subscription state
   const channelId =
@@ -413,6 +417,23 @@ const VideoInfo = ({ video }: any) => {
     }
   };
 
+  const handleConfirmDeleteVideo = async () => {
+    if (!video?._id || isDeletingVideo) return;
+    setIsDeletingVideo(true);
+    try {
+      const res = await axiosInstance.delete(`/video/${video._id}`);
+      toast.success(res.data?.message || "Video deleted successfully.");
+      setIsDeleteDialogOpen(false);
+      router.push("/studio?tab=videos");
+    } catch (err: any) {
+      toast.error(
+        err.response?.data?.message || "Failed to delete video. Please try again."
+      );
+    } finally {
+      setIsDeletingVideo(false);
+    }
+  };
+
   const timeAgo = video?.createdAt
     ? formatDistanceToNow(new Date(video.createdAt), { addSuffix: true })
     : "recently";
@@ -453,16 +474,29 @@ const VideoInfo = ({ video }: any) => {
           </div>
 
           {/* Interactive Subscribe Button with Real-time Count & Persistence */}
-          {user?._id && channelId && user._id === channelId ? (
-            <Link href={`/channel/${channelId}`}>
+          {user?._id && channelId && String(user._id) === String(channelId) ? (
+            <div className="flex items-center gap-2 ml-2">
+              <Link href={`/channel/${channelId}`}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="rounded-full text-xs text-gray-600 border-gray-300"
+                >
+                  Your Channel
+                </Button>
+              </Link>
               <Button
+                type="button"
                 size="sm"
                 variant="outline"
-                className="ml-2 rounded-full text-xs text-gray-600 border-gray-300"
+                disabled={isDeletingVideo}
+                onClick={() => setIsDeleteDialogOpen(true)}
+                className="rounded-full text-xs text-red-600 border-red-200 hover:bg-red-50 hover:text-red-700 gap-1"
               >
-                Your Channel
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete
               </Button>
-            </Link>
+            </div>
           ) : (
             <Button
               size="sm"
@@ -706,6 +740,16 @@ const VideoInfo = ({ video }: any) => {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {/* Delete Video Confirmation Dialog (Owner only) */}
+      <DeleteVideoDialog
+        open={isDeleteDialogOpen}
+        onOpenChange={(open) => {
+          if (!open && !isDeletingVideo) setIsDeleteDialogOpen(false);
+        }}
+        videoTitle={video?.videotitle}
+        isDeleting={isDeletingVideo}
+        onConfirm={handleConfirmDeleteVideo}
+      />
     </div>
   );
 };

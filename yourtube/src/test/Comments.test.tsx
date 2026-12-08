@@ -302,4 +302,51 @@ describe("Comments Component", () => {
 
     consoleSpy.mockRestore();
   });
+
+  it("displays sanitized translation error message and clears loading state on API failure", async () => {
+    (axiosInstance.post as any).mockRejectedValue({
+      response: {
+        data: {
+          message: "Translation failed. Please try again later.",
+        },
+      },
+    });
+
+    render(<Comments videoId={videoId} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+    });
+
+    const translateBtns = screen.getAllByRole("button", { name: /translate/i });
+    fireEvent.click(translateBtns[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Translation failed. Please try again later.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+      expect(translateBtns[0]).not.toBeDisabled();
+    });
+  });
+
+  it("clears loading state if translation API returns empty payload", async () => {
+    (axiosInstance.post as any).mockResolvedValue({
+      data: {
+        translatedText: "",
+      },
+    });
+
+    render(<Comments videoId={videoId} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+    });
+
+    const translateBtns = screen.getAllByRole("button", { name: /translate/i });
+    fireEvent.click(translateBtns[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Translation failed. Please try again later.")).toBeInTheDocument();
+      expect(translateBtns[0]).not.toBeDisabled();
+    });
+  });
 });

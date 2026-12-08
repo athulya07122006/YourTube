@@ -169,7 +169,13 @@ const ChannelPage = () => {
             )}
 
             <div className="px-4 pb-8">
-              <ChannelVideos videos={videos} />
+              <ChannelVideos
+                videos={videos}
+                isOwner={!!isOwner}
+                onVideoDeleted={(deletedId: string) =>
+                  setVideos((prev) => prev.filter((v) => v._id !== deletedId))
+                }
+              />
             </div>
           </>
         )}

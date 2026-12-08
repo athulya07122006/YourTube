@@ -5,6 +5,7 @@ import {
   getchannelvideos,
   searchvideo,
   uploadvideo,
+  deletevideo,
   recordWatchHeartbeat,
   streamVideoById,
   streamVideoByKey,
@@ -29,5 +30,6 @@ routes.get("/:id/ad-eligibility", optionalAuth, getAdDecision);
 routes.post("/:id/ad-impression", optionalAuth, recordAdImpression);
 routes.post("/upload", verifyAuth, upload.single("file"), uploadvideo);
 routes.post("/:id/watch-heartbeat", optionalAuth, recordWatchHeartbeat);
+routes.delete("/:id", verifyAuth, deletevideo);
 
 export default routes;

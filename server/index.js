@@ -11,8 +11,10 @@ validateProductionEnv();
 import express from "express";
 import cors from "cors";
 import path from "path";
+import mongoose from "mongoose";
 import rateLimit from "express-rate-limit";
-import connectDB from "./config/db.js";
+import connectDB, { isDatabaseInitialized } from "./config/db.js";
+import Video from "./Modals/video.js";
 import userroutes from "./routes/auth.js";
 import videoroutes from "./routes/video.js";
 import likeroutes from "./routes/like.js";
@@ -155,6 +157,94 @@ app.use(
       });
     }
     next();
+  },
+  async (req, res, next) => {
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(req.path || "");
+    } catch {
+      return res.status(400).json({ message: "Invalid upload path encoding." });
+    }
+
+    if (decodedPath.includes("\0")) {
+      return res.status(400).json({ message: "Invalid upload path." });
+    }
+
+    const normalizedRel = decodedPath.replace(/\\/g, "/").replace(/^\/+/, "").trim();
+    if (!normalizedRel) {
+      return next();
+    }
+    if (normalizedRel.split("/").includes("..")) {
+      return res.status(400).json({ message: "Invalid upload path." });
+    }
+
+    const filename = path.posix.basename(normalizedRel);
+    if (!filename || filename === "." || filename === "..") {
+      return next();
+    }
+
+    // Fail closed with 503 if DB was initialized (or outside test fixtures) and is unavailable
+    if (mongoose.connection.readyState !== 1) {
+      if (isDatabaseInitialized() || process.env.NODE_ENV !== "test") {
+        return res.status(503).json({
+          message: "Database temporarily unavailable. Please try again shortly.",
+        });
+      }
+      // Allow pure DB-less unit test fixtures to serve static test assets
+      return next();
+    }
+
+    try {
+      const winRel = normalizedRel.replace(/\//g, "\\");
+      const matchClauses = [
+        { filename },
+        { filepath: `uploads/${filename}` },
+        { filepath: `uploads\\${filename}` },
+        { filepath: `videos/${filename}` },
+        { filepath: `r2://videos/${filename}` },
+        { filepath: `r2://uploads/${filename}` },
+        { storageKey: `uploads/${filename}` },
+        { storageKey: `uploads\\${filename}` },
+        { storageKey: `videos/${filename}` },
+        { storageKey: `r2://videos/${filename}` },
+      ];
+
+      if (normalizedRel !== filename) {
+        matchClauses.push(
+          { filepath: `uploads/${normalizedRel}` },
+          { filepath: `uploads\\${winRel}` },
+          { filepath: `videos/${normalizedRel}` },
+          { filepath: `r2://videos/${normalizedRel}` },
+          { storageKey: `uploads/${normalizedRel}` },
+          { storageKey: `uploads\\${winRel}` },
+          { storageKey: `videos/${normalizedRel}` }
+        );
+      }
+
+      // Shared-storage precedence: if ANY active sibling video still references this file/key, allow streaming
+      const activeExists = await Video.exists({
+        status: { $ne: "deleting" },
+        $or: matchClauses,
+      });
+      if (activeExists) {
+        return next();
+      }
+
+      const deletingExists = await Video.exists({
+        status: "deleting",
+        $or: matchClauses,
+      });
+      if (deletingExists) {
+        return res.status(404).json({ message: "Video not found." });
+      }
+
+      return next();
+    } catch (err) {
+      console.error("[UploadsGuard] Error checking video deletion status:", err?.message || err);
+      return res.status(503).json({
+        message: "Unable to verify media availability right now. Please try again.",
+      });
+    }
   },
   express.static(uploadsPath, {
     setHeaders: (res) => {

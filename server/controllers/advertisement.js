@@ -27,7 +27,7 @@ export const getAdDecision = async (req, res) => {
     }
 
     if (id) {
-      targetVideo = await video.findById(id);
+      targetVideo = await video.findOne({ _id: id, status: { $ne: "deleting" } });
       if (!targetVideo) {
         return res.status(404).json({ message: "Video not found." });
       }

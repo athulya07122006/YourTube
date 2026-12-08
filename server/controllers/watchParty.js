@@ -39,7 +39,7 @@ export const createParty = async (req, res) => {
       return res.status(400).json({ message: "A valid video ID is required." });
     }
 
-    const targetVideo = await video.findById(videoId);
+    const targetVideo = await video.findOne({ _id: videoId, status: { $ne: "deleting" } });
     if (!targetVideo) {
       return res.status(404).json({ message: "Video not found." });
     }

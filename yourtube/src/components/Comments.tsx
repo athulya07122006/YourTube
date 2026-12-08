@@ -418,11 +418,23 @@ const Comments = ({ videoId }: any) => {
             error: null,
           },
         }));
+      } else {
+        setTranslations((prev) => ({
+          ...prev,
+          [comment._id]: {
+            translatedText: "",
+            targetLang,
+            originalLang: comment.originalLanguage || "en",
+            showingOriginal: true,
+            loading: false,
+            error: "Translation failed. Please try again later.",
+          },
+        }));
       }
     } catch (error: any) {
       const errMsg =
         error.response?.data?.message ||
-        "Translation unavailable. Service may not be configured.";
+        "Translation failed. Please try again later.";
       setTranslations((prev) => ({
         ...prev,
         [comment._id]: {

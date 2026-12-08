@@ -5,9 +5,27 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import video from "../Modals/video.js";
 import WatchTime from "../Modals/watchTime.js";
+import Comment from "../Modals/comment.js";
+import CommentReaction from "../Modals/commentReaction.js";
+import CommentReport from "../Modals/commentReport.js";
+import ModerationLog from "../Modals/moderationLog.js";
+import Like from "../Modals/like.js";
+import WatchLater from "../Modals/watchlater.js";
+import History from "../Modals/history.js";
+import WatchParty from "../Modals/WatchParty.js";
 import { validateVideoSignature } from "../filehelper/videoSignature.js";
 import { PLANS, getEffectivePlan } from "../config/plans.js";
-import { uploadVideoFile, deleteR2Object, getStorageDriver, streamVideo } from "../services/storageService.js";
+import {
+  uploadVideoFile,
+  deleteR2Object,
+  deleteVideoStorageObject,
+  buildSharedStorageReferenceClauses,
+  getStorageDriver,
+  streamVideo,
+} from "../services/storageService.js";
+import { getIO } from "../services/socketService.js";
+
+const ACTIVE_VIDEO_FILTER = { status: { $ne: "deleting" } };
 
 const execFileAsync = promisify(execFile);
 
@@ -280,7 +298,7 @@ export const uploadvideo = async (req, res) => {
  */
 export const getallvideo = async (req, res) => {
   try {
-    const files = await video.find().sort({ createdAt: -1 });
+    const files = await video.find(ACTIVE_VIDEO_FILTER).sort({ createdAt: -1 });
     return res.status(200).json(files);
   } catch (error) {
     console.error("Get all videos error:", error);
@@ -298,7 +316,9 @@ export const getvideobyid = async (req, res) => {
   }
 
   try {
-    const singleVideo = await video.findById(id).populate("uploader", "name channelname image");
+    const singleVideo = await video
+      .findOne({ _id: id, ...ACTIVE_VIDEO_FILTER })
+      .populate("uploader", "name channelname image");
     if (!singleVideo) {
       return res.status(404).json({ message: "Video not found." });
     }
@@ -319,7 +339,9 @@ export const getchannelvideos = async (req, res) => {
   }
 
   try {
-    const channelVideos = await video.find({ uploader: channelId }).sort({ createdAt: -1 });
+    const channelVideos = await video
+      .find({ uploader: channelId, ...ACTIVE_VIDEO_FILTER })
+      .sort({ createdAt: -1 });
     return res.status(200).json(channelVideos);
   } catch (error) {
     console.error("Get channel videos error:", error);
@@ -340,6 +362,7 @@ export const searchvideo = async (req, res) => {
     const searchQuery = q.trim();
     const results = await video
       .find({
+        ...ACTIVE_VIDEO_FILTER,
         $or: [
           { videotitle: { $regex: searchQuery, $options: "i" } },
           { videochanel: { $regex: searchQuery, $options: "i" } },
@@ -366,7 +389,7 @@ export const recordWatchHeartbeat = async (req, res) => {
       return res.status(400).json({ message: "Invalid video ID format." });
     }
 
-    const targetVideo = await video.findById(id);
+    const targetVideo = await video.findOne({ _id: id, ...ACTIVE_VIDEO_FILTER });
     if (!targetVideo) {
       return res.status(404).json({ message: "Video not found." });
     }
@@ -451,7 +474,7 @@ export const streamVideoById = async (req, res) => {
       return res.status(400).json({ message: "Invalid video ID." });
     }
 
-    const videoRecord = await video.findById(id);
+    const videoRecord = await video.findOne({ _id: id, ...ACTIVE_VIDEO_FILTER });
     if (!videoRecord) {
       return res.status(404).json({ message: "Video not found." });
     }
@@ -471,6 +494,19 @@ export const streamVideoById = async (req, res) => {
 export const streamVideoByKey = async (req, res) => {
   try {
     const key = decodeURIComponent(req.params.key);
+    const activeDocExists = await video.exists({
+      ...ACTIVE_VIDEO_FILTER,
+      $or: [{ storageKey: key }, { filepath: `r2://${key}` }],
+    });
+    if (!activeDocExists) {
+      const deletingDocExists = await video.exists({
+        status: "deleting",
+        $or: [{ storageKey: key }, { filepath: `r2://${key}` }],
+      });
+      if (deletingDocExists) {
+        return res.status(404).json({ message: "Video not found." });
+      }
+    }
     return await streamVideo(req, res, {
       storageType: "r2",
       storageKey: key,
@@ -482,5 +518,261 @@ export const streamVideoByKey = async (req, res) => {
     if (!res.headersSent) {
       return res.status(500).json({ message: "Error streaming video by key." });
     }
+  }
+};
+
+// In-memory guard to serialize/prevent concurrent duplicate delete calls for the same video ID
+const activeVideoDeletions = new Set();
+
+const isTransactionUnsupportedError = (err) => {
+  if (!err) return false;
+  const msg = String(err.message || "");
+  return (
+    err.code === 20 ||
+    err.codeName === "IllegalOperation" ||
+    msg.includes("Transaction numbers are only allowed on a replica set member or mongos") ||
+    msg.includes("Sessions are not supported")
+  );
+};
+
+/**
+ * Executes database operations inside a MongoDB transaction when supported (Atlas / replica set),
+ * cleanly falling back to non-transactional execution on standalone instances (e.g. local/memory test DB).
+ */
+const runWithOptionalTransaction = async (workFn) => {
+  let session = null;
+  try {
+    session = await mongoose.startSession();
+    let result;
+    await session.withTransaction(async () => {
+      result = await workFn(session);
+    });
+    return { result, usedTransaction: true };
+  } catch (err) {
+    if (isTransactionUnsupportedError(err)) {
+      const result = await workFn(null);
+      return { result, usedTransaction: false };
+    }
+    throw err;
+  } finally {
+    if (session) {
+      await session.endSession().catch(() => {});
+    }
+  }
+};
+
+/**
+ * Owner-only Video Deletion (DELETE /video/:id)
+ * Recoverable Two-Phase Deletion Workflow:
+ * - Phase 1a: Atomically mark video as status="deleting" (immediately hidden from public feeds, search,
+ *             watch, streaming, and downloads while preserving metadata & storage refs for retries)
+ * - Phase 1b: Check normalized shared-storage references across active sibling records, then remove unshared
+ *             media from R2/local disk (ignoring NoSuchKey/ENOENT; safe retry on storage error)
+ * - Phase 2:  Atomically remove video doc + cascade video-scoped DB records inside transaction (when supported),
+ *             safely end active Watch Parties and broadcast Socket.IO party:ended after commit
+ */
+export const deletevideo = async (req, res) => {
+  if (!req.user?._id) {
+    return res.status(401).json({ message: "Authentication required." });
+  }
+
+  const { id } = req.params;
+  if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+    return res.status(400).json({ message: "Invalid video ID format." });
+  }
+
+  const lockKey = id.toString();
+  if (activeVideoDeletions.has(lockKey)) {
+    return res.status(409).json({
+      message: "Deletion for this video is already in progress. Please wait.",
+    });
+  }
+
+  activeVideoDeletions.add(lockKey);
+
+  try {
+    const existingVideo = await video.findById(id);
+    if (!existingVideo) {
+      return res.status(404).json({ message: "Video not found." });
+    }
+
+    if (
+      !existingVideo.uploader ||
+      existingVideo.uploader.toString() !== req.user._id.toString()
+    ) {
+      return res.status(403).json({
+        message: "Forbidden: You can only delete videos that you own.",
+      });
+    }
+
+    // Phase 1a: Acquire durable tombstone status="deleting" (or resume an interrupted retry safely)
+    let targetVideo = existingVideo;
+    if (existingVideo.status !== "deleting") {
+      targetVideo = await video.findOneAndUpdate(
+        {
+          _id: existingVideo._id,
+          uploader: req.user._id,
+          status: { $ne: "deleting" },
+        },
+        {
+          $set: {
+            status: "deleting",
+            deletingAt: new Date(),
+          },
+        },
+        { new: true }
+      );
+
+      if (!targetVideo) {
+        const currentDoc = await video.findById(id);
+        if (!currentDoc) {
+          return res.status(404).json({ message: "Video was already deleted." });
+        }
+        return res.status(409).json({
+          message: "Deletion for this video is already in progress. Please wait.",
+        });
+      }
+    }
+
+    // Phase 1b: Normalized shared-storage check against active sibling video documents
+    const refClauses = buildSharedStorageReferenceClauses(targetVideo);
+    let hasSharedStorageRef = false;
+    if (refClauses.length > 0) {
+      hasSharedStorageRef = Boolean(
+        await video.exists({
+          _id: { $ne: targetVideo._id },
+          ...ACTIVE_VIDEO_FILTER,
+          $or: refClauses,
+        })
+      );
+    }
+
+    let storageOutcome = { skippedShared: hasSharedStorageRef, deleted: false, missing: false };
+    if (!hasSharedStorageRef) {
+      try {
+        storageOutcome = await deleteVideoStorageObject(targetVideo);
+      } catch (storageErr) {
+        console.error(
+          `[VideoDelete] Storage removal failed for video ${lockKey}:`,
+          storageErr?.message || storageErr
+        );
+        return res.status(502).json({
+          message:
+            "Failed to remove video file from storage. Video removal paused safely; please retry.",
+          code: "STORAGE_DELETE_FAILED",
+          retryable: true,
+        });
+      }
+    }
+
+    // Capture active Watch Parties referencing this video before ending them
+    const activePartiesToEnd = await WatchParty.find({
+      video: targetVideo._id,
+      status: "active",
+    })
+      .select("partyId")
+      .lean();
+
+    // Phase 2: Atomically remove video tombstone & cascade video-scoped records inside transaction
+    let dbOutcome;
+    try {
+      const txResult = await runWithOptionalTransaction(async (session) => {
+        const sessionOpts = session ? { session } : {};
+
+        // Delete child collections first and delete the video doc LAST so both transactional
+        // (Atlas) and non-transactional deployments preserve the deleting tombstone on DB failure.
+        const checkQuery = video.findOne({ _id: targetVideo._id, uploader: req.user._id }).select("_id");
+        if (session) checkQuery.session(session);
+        const stillPresent = await checkQuery;
+        if (!stillPresent) {
+          return { notFoundDuringDelete: true };
+        }
+
+        const commentsQuery = Comment.find({ videoid: targetVideo._id }).select("_id");
+        if (session) commentsQuery.session(session);
+        const commentDocs = await commentsQuery;
+        const commentIds = commentDocs.map((c) => c._id);
+
+        if (commentIds.length > 0) {
+          await CommentReaction.deleteMany({ commentId: { $in: commentIds } }, sessionOpts);
+          await ModerationLog.deleteMany({ commentId: { $in: commentIds } }, sessionOpts);
+        }
+
+        await Comment.deleteMany({ videoid: targetVideo._id }, sessionOpts);
+        await CommentReport.deleteMany({ videoId: targetVideo._id }, sessionOpts);
+        await Like.deleteMany({ videoid: targetVideo._id }, sessionOpts);
+        await WatchLater.deleteMany({ videoid: targetVideo._id }, sessionOpts);
+        await History.deleteMany({ videoid: targetVideo._id }, sessionOpts);
+        await WatchTime.deleteMany({ video: targetVideo._id }, sessionOpts);
+
+        // Safely close any active Watch Party referencing this deleted video
+        await WatchParty.updateMany(
+          { video: targetVideo._id, status: "active" },
+          { $set: { status: "ended", endedAt: new Date() } },
+          sessionOpts
+        );
+
+        const deletedDoc = await video.findOneAndDelete(
+          { _id: targetVideo._id, uploader: req.user._id },
+          sessionOpts
+        );
+
+        return { notFoundDuringDelete: !deletedDoc };
+      });
+
+      dbOutcome = txResult.result;
+    } catch (dbErr) {
+      // Video remains safely tombstoned in status="deleting" (hidden from all feeds) so retry completes cleanly
+      console.error(
+        `[VideoDelete][RETRY_REQUIRED] Database cleanup failed for tombstoned video ${lockKey}:`,
+        dbErr?.message || dbErr
+      );
+      return res.status(500).json({
+        message: "Database cleanup failed while deleting video. Please retry.",
+        code: "DB_DELETE_FAILED",
+        retryable: true,
+      });
+    }
+
+    if (dbOutcome?.notFoundDuringDelete) {
+      return res.status(404).json({ message: "Video was already deleted." });
+    }
+
+    // Notify connected Watch Party rooms cleanly after DB transaction commits
+    try {
+      const io = getIO();
+      if (io && activePartiesToEnd.length > 0) {
+        for (const party of activePartiesToEnd) {
+          if (party?.partyId) {
+            io.in(`party:${party.partyId}`).emit("party:ended", {
+              message: "This Watch Party ended because the video was deleted.",
+            });
+          }
+        }
+      }
+    } catch (socketErr) {
+      console.warn(
+        "[VideoDelete] Non-fatal Socket.IO Watch Party notification error:",
+        socketErr?.message || socketErr
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Video deleted successfully.",
+      deletedVideoId: lockKey,
+      storageCleanup: {
+        sharedReferencePreserved: hasSharedStorageRef,
+        deletedFromStorage: Boolean(storageOutcome?.deleted),
+        alreadyMissingInStorage: Boolean(storageOutcome?.missing),
+      },
+    });
+  } catch (error) {
+    console.error("deletevideo error:", error?.message || error);
+    return res.status(500).json({
+      message: "Something went wrong while deleting the video.",
+    });
+  } finally {
+    activeVideoDeletions.delete(lockKey);
   }
 };

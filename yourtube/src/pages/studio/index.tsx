@@ -7,6 +7,7 @@ import axiosInstance from "@/lib/axiosinstance";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import VideoUploader from "@/components/VideoUploader";
+import DeleteVideoDialog from "@/components/DeleteVideoDialog";
 import { toast } from "sonner";
 import { formatDistanceToNow } from "date-fns";
 import {
@@ -147,6 +148,8 @@ export default function CreatorStudioPage() {
   // Delete modal state
   const [deleteTargetReport, setDeleteTargetReport] =
     useState<ReportedCommentItem | null>(null);
+  const [deleteTargetVideo, setDeleteTargetVideo] = useState<any | null>(null);
+  const [deletingVideoId, setDeletingVideoId] = useState<string | null>(null);
 
   // 1. Fetch Creator's Uploaded Videos
   const fetchVideos = async () => {
@@ -244,6 +247,24 @@ export default function CreatorStudioPage() {
     } finally {
       setActionLoadingId(null);
       setDeleteTargetReport(null);
+    }
+  };
+
+  const handleConfirmDeleteVideo = async () => {
+    if (!deleteTargetVideo?._id || deletingVideoId) return;
+    const targetId = deleteTargetVideo._id;
+    setDeletingVideoId(targetId);
+    try {
+      const res = await axiosInstance.delete(`/video/${targetId}`);
+      setVideos((prev) => prev.filter((v) => v._id !== targetId));
+      setDeleteTargetVideo(null);
+      toast.success(res.data?.message || "Video deleted successfully.");
+    } catch (err: any) {
+      toast.error(
+        err.response?.data?.message || "Failed to delete video. Please try again."
+      );
+    } finally {
+      setDeletingVideoId(null);
     }
   };
 
@@ -682,12 +703,25 @@ export default function CreatorStudioPage() {
                                 : "N/A"}
                             </td>
                             <td className="p-3 text-right">
-                              <Link href={`/watch/${v._id}`}>
-                                <Button size="sm" variant="outline" className="text-xs gap-1">
-                                  <ExternalLink className="w-3.5 h-3.5" />
-                                  Watch
+                              <div className="flex items-center justify-end gap-2">
+                                <Link href={`/watch/${v._id}`}>
+                                  <Button size="sm" variant="outline" className="text-xs gap-1">
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                    Watch
+                                  </Button>
+                                </Link>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="destructive"
+                                  className="text-xs gap-1"
+                                  disabled={deletingVideoId === v._id}
+                                  onClick={() => setDeleteTargetVideo(v)}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  Delete
                                 </Button>
-                              </Link>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -1046,6 +1080,16 @@ export default function CreatorStudioPage() {
             </DialogFooter>
           </DialogContent>
         </Dialog>
+        {/* Video Deletion Confirmation Dialog */}
+        <DeleteVideoDialog
+          open={!!deleteTargetVideo}
+          onOpenChange={(open) => {
+            if (!open && !deletingVideoId) setDeleteTargetVideo(null);
+          }}
+          videoTitle={deleteTargetVideo?.videotitle}
+          isDeleting={Boolean(deletingVideoId)}
+          onConfirm={handleConfirmDeleteVideo}
+        />
       </div>
     </>
   );

@@ -81,8 +81,8 @@ export const requestDownloadToken = async (req, res) => {
       return res.status(400).json({ message: "Invalid video ID format." });
     }
 
-    // 1. Verify video exists
-    const video = await Video.findById(videoId);
+    // 1. Verify video exists and is not being deleted
+    const video = await Video.findOne({ _id: videoId, status: { $ne: "deleting" } });
     if (!video) {
       return res.status(404).json({ message: "Video not found." });
     }
@@ -248,7 +248,7 @@ export const streamDownloadFile = async (req, res) => {
       }
     }
 
-    const video = await Video.findById(decoded.videoId);
+    const video = await Video.findOne({ _id: decoded.videoId, status: { $ne: "deleting" } });
     if (!video) {
       return res.status(404).json({ message: "Video not found." });
     }

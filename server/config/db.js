@@ -1,6 +1,10 @@
 import mongoose from "mongoose";
 
 let isConnected = false;
+let dbInitialized = false;
+
+export const isDatabaseInitialized = () =>
+  dbInitialized || mongoose.connection.readyState !== 0;
 
 export const connectDB = async (url) => {
   const dbUrl = url || process.env.DB_URL;
@@ -23,21 +27,25 @@ export const connectDB = async (url) => {
   }
 
   // Setup connection event listeners
-  mongoose.connection.on("connected", () => {
-    isConnected = true;
-    console.log("MongoDB connection successfully established.");
-  });
+  if (mongoose.connection.listenerCount("connected") === 0) {
+    mongoose.connection.on("connected", () => {
+      isConnected = true;
+      dbInitialized = true;
+      console.log("MongoDB connection successfully established.");
+    });
 
-  mongoose.connection.on("error", (err) => {
-    console.error("MongoDB connection runtime error:", err.message);
-  });
+    mongoose.connection.on("error", (err) => {
+      console.error("MongoDB connection runtime error:", err.message);
+    });
 
-  mongoose.connection.on("disconnected", () => {
-    isConnected = false;
-    console.warn("MongoDB disconnected.");
-  });
+    mongoose.connection.on("disconnected", () => {
+      isConnected = false;
+      console.warn("MongoDB disconnected.");
+    });
+  }
 
   try {
+    dbInitialized = true;
     const conn = await mongoose.connect(dbUrl, {
       autoIndex: true,
       serverSelectionTimeoutMS: 5000,
