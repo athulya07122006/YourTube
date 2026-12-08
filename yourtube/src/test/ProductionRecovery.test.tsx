@@ -312,4 +312,13 @@ describe("Production Recovery Regression Tests", () => {
     expect(toast.error).not.toHaveBeenCalled();
     expect(toast.success).not.toHaveBeenCalled();
   });
+
+  it("reads environment-driven Firebase config targeting yourtube-84e10 without old yourtube-8cda9 fallback", async () => {
+    const actualFirebase = await vi.importActual<any>("@/lib/firebase");
+    expect(actualFirebase.firebaseConfig.projectId).toBe("yourtube-84e10");
+    expect(actualFirebase.firebaseConfig.authDomain).toBe("yourtube-84e10.firebaseapp.com");
+    expect(actualFirebase.firebaseConfig.storageBucket).toBe("yourtube-84e10.firebasestorage.app");
+    expect(actualFirebase.firebaseConfig.messagingSenderId).toBe("924509060523");
+    expect(actualFirebase.firebaseConfig.appId).toBe("1:924509060523:web:b1d20dbbbfeab8d3bde6ee");
+  });
 });

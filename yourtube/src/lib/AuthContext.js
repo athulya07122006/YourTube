@@ -50,7 +50,9 @@ export const UserProvider = ({ children }) => {
       localStorage.removeItem("yourtube_token");
     }
     try {
-      await signOut(auth);
+      if (auth) {
+        await signOut(auth);
+      }
     } catch (error) {
       console.error("Error during sign out:", error);
     }
@@ -140,6 +142,10 @@ export const UserProvider = ({ children }) => {
     if (popupInFlightRef.current) {
       return;
     }
+    if (!auth) {
+      toast.error("Firebase sign-in is not configured for this environment.");
+      return;
+    }
     popupInFlightRef.current = true;
     try {
       const result = await signInWithPopup(auth, provider);
@@ -164,6 +170,11 @@ export const UserProvider = ({ children }) => {
           localStorage.removeItem("user");
         }
       }
+    }
+
+    if (!auth) {
+      setLoading(false);
+      return;
     }
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseuser) => {

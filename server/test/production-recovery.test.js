@@ -248,6 +248,14 @@ async function runProductionRecoveryTests() {
 
     assert.strictEqual(invalidTokenRes.status, 401, "Invalid Bearer token should return HTTP 401");
     assert.strictEqual(invalidTokenRes.body.message, "Invalid or expired authentication token.");
+    const firebaseAdminSource = fs.readFileSync(
+      path.resolve(process.cwd(), "config", "firebaseAdmin.js"),
+      "utf8"
+    );
+    assert(
+      firebaseAdminSource.includes("yourtube-84e10") && !firebaseAdminSource.includes("yourtube-8cda9"),
+      "firebaseAdmin.js fallback project ID must point to yourtube-84e10"
+    );
     console.log("   ✅ Invalid Bearer token properly rejected with HTTP 401.");
 
     // -------------------------------------------------------------

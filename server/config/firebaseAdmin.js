@@ -13,7 +13,7 @@ export const initFirebaseAdmin = () => {
   }
 
   const serviceAccountKeyPath = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
-  const projectId = process.env.FIREBASE_PROJECT_ID || "yourtube-8cda9";
+  const projectId = process.env.FIREBASE_PROJECT_ID || "yourtube-84e10";
 
   try {
     if (serviceAccountKeyPath) {
