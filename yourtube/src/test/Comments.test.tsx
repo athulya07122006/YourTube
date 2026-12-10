@@ -70,8 +70,13 @@ describe("Comments Component", () => {
     },
   ];
 
+  let fetchMock: any;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    window.sessionStorage.clear();
+    fetchMock = vi.fn();
+    global.fetch = fetchMock;
     mockCurrentUser = {
       _id: "user_current",
       name: "Current User",
@@ -176,12 +181,17 @@ describe("Comments Component", () => {
     });
   });
 
-  it("performs translation action and displays translated content", async () => {
-    (axiosInstance.post as any).mockResolvedValue({
-      data: {
-        translatedText: "इस ट्यूटोरियल ने मुझे अवधारणाओं को अच्छी तरह से समझने में मदद की!",
-        originalLanguage: "en",
-      },
+  it("performs direct browser Google GTX translation and displays translated content", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json; charset=utf-8" },
+      text: async () =>
+        JSON.stringify([
+          [["इस ट्यूटोरियल ने मुझे अवधारणाओं को अच्छी तरह से समझने में मदद की!", "This tutorial helped...", null, null, 1]],
+          null,
+          "en",
+        ]),
     });
 
     render(<Comments videoId={videoId} />);
@@ -190,17 +200,23 @@ describe("Comments Component", () => {
       expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
     });
 
-    // Find translate button for the first comment
     const translateBtns = screen.getAllByRole("button", { name: /translate/i });
     expect(translateBtns.length).toBeGreaterThan(0);
 
     fireEvent.click(translateBtns[0]);
 
     await waitFor(() => {
-      expect(axiosInstance.post).toHaveBeenCalledWith(
-        "/comment/comment_1/translate",
-        expect.objectContaining({ targetLang: "en" })
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q="),
+        expect.objectContaining({
+          method: "GET",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+        })
       );
+      const fetchOpts = fetchMock.mock.calls[0][1];
+      expect(fetchOpts.headers).toBeUndefined();
+      expect(axiosInstance.post).not.toHaveBeenCalled();
       expect(
         screen.getByText("इस ट्यूटोरियल ने मुझे अवधारणाओं को अच्छी तरह से समझने में मदद की!")
       ).toBeInTheDocument();
@@ -303,14 +319,35 @@ describe("Comments Component", () => {
     consoleSpy.mockRestore();
   });
 
-  it("displays sanitized translation error message and clears loading state on API failure", async () => {
-    (axiosInstance.post as any).mockRejectedValue({
-      response: {
-        data: {
-          message: "Translation failed. Please try again later.",
-        },
-      },
+  it("displays rate-limit message and clears loading state on GTX HTTP 429 without falling back to Render", async () => {
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 429,
+      headers: { get: () => "text/html" },
+      text: async () => "<html>429 Too Many Requests</html>",
     });
+
+    render(<Comments videoId={videoId} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+    });
+
+    const translateBtns = screen.getAllByRole("button", { name: /translate/i });
+    fireEvent.click(translateBtns[0]);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Translation service is busy right now. Please try again in a moment.")
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+      expect(axiosInstance.post).not.toHaveBeenCalled();
+      expect(translateBtns[0]).not.toBeDisabled();
+    });
+  });
+
+  it("displays sanitized error message on network failure and clears loading state", async () => {
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
 
     render(<Comments videoId={videoId} />);
 
@@ -324,15 +361,54 @@ describe("Comments Component", () => {
     await waitFor(() => {
       expect(screen.getByText("Translation failed. Please try again later.")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
+      expect(axiosInstance.post).not.toHaveBeenCalled();
       expect(translateBtns[0]).not.toBeDisabled();
     });
   });
 
-  it("clears loading state if translation API returns empty payload", async () => {
-    (axiosInstance.post as any).mockResolvedValue({
-      data: {
-        translatedText: "",
-      },
+  it("aborts and displays timeout message after 8 seconds when Google GTX stalls", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fetchMock.mockImplementation((_url: string, opts: any) =>
+        new Promise((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        })
+      );
+
+      render(<Comments videoId={videoId} />);
+
+      await waitFor(() => {
+        expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+      });
+
+      const translateBtns = screen.getAllByRole("button", { name: /translate/i });
+      fireEvent.click(translateBtns[0]);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(8100);
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText("Translation request timed out. Please try again.")
+        ).toBeInTheDocument();
+        expect(translateBtns[0]).not.toBeDisabled();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears loading state if Google GTX returns empty translation payload", async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      text: async () => JSON.stringify([[["   ", "hello"]], null, "en"]),
     });
 
     render(<Comments videoId={videoId} />);
@@ -348,5 +424,120 @@ describe("Comments Component", () => {
       expect(screen.getByText("Translation failed. Please try again later.")).toBeInTheDocument();
       expect(translateBtns[0]).not.toBeDisabled();
     });
+  });
+
+  it("uses pre-loaded MongoDB translations cleanly while bypassing stale editedAt and mock entries", async () => {
+    const t0 = new Date(Date.now() - 10000).toISOString();
+    const tNewerEdit = new Date(Date.now() - 2000).toISOString();
+
+    (axiosInstance.get as any).mockResolvedValue({
+      data: [
+        {
+          ...sampleComments[0],
+          translations: {
+            hi: {
+              text: "MongoDB cached Hindi translation",
+              provider: "google",
+              translatedAt: t0,
+            },
+          },
+        },
+        {
+          ...sampleComments[1],
+          editedAt: tNewerEdit,
+          translations: {
+            hi: {
+              text: "Outdated pre-edit Hindi translation",
+              provider: "google",
+              translatedAt: t0,
+            },
+          },
+        },
+      ],
+    });
+
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      text: async () =>
+        JSON.stringify([[["Fresh Hindi translation after edit", "Excellent...", null, null, 1]], null, "en"]),
+    });
+
+    render(<Comments videoId={videoId} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+    });
+
+    const selects = screen.getAllByRole("combobox");
+    // 1. Fresh MongoDB cache hit for comment_1 -> 0 fetch calls
+    fireEvent.change(selects[0], { target: { value: "hi" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /translate/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText("MongoDB cached Hindi translation")).toBeInTheDocument();
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. Stale editedAt cache on comment_2 -> calls GTX fetch
+    fireEvent.change(selects[1], { target: { value: "hi" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /translate/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Fresh Hindi translation after edit")).toBeInTheDocument();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("caches browser translations in sessionStorage across component remounts and supports all 10 languages", async () => {
+    const all10 = ["en", "hi", "ml", "ta", "te", "kn", "es", "fr", "de", "ar"];
+    fetchMock.mockImplementation(async (url: string) => {
+      const parsed = new URL(url);
+      const tl = parsed.searchParams.get("tl") || "en";
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "application/json" },
+        text: async () => JSON.stringify([[[`Translated_${tl}`, "orig"]], null, "en"]),
+      };
+    });
+
+    const { unmount } = render(<Comments videoId={videoId} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+    });
+
+    for (const lang of all10) {
+      const selects = screen.getAllByRole("combobox");
+      fireEvent.change(selects[0], { target: { value: lang } });
+      fireEvent.click(screen.getAllByRole("button", { name: /translate/i })[0]);
+
+      await waitFor(() => {
+        expect(screen.getByText(`Translated_${lang}`)).toBeInTheDocument();
+      });
+
+      // Return to original view so language select reappears for the next language
+      fireEvent.click(screen.getAllByRole("button", { name: /show original/i })[0]);
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(all10.length);
+
+    // Remount and translate to "ml" -> served from sessionStorage with 0 new fetch calls
+    unmount();
+    render(<Comments videoId={videoId} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Sarah Jenkins")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getAllByRole("combobox")[0], { target: { value: "ml" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /translate/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText("Translated_ml")).toBeInTheDocument();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(all10.length);
   });
 });

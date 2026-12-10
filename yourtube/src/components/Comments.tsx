@@ -38,6 +38,12 @@ import {
   X,
 } from "lucide-react";
 
+interface CachedMongoTranslation {
+  text?: string;
+  provider?: string;
+  translatedAt?: string | Date;
+}
+
 interface Comment {
   _id: string;
   videoid: string;
@@ -49,6 +55,7 @@ interface Comment {
   createdAt?: string;
   editedAt?: string;
   originalLanguage?: string;
+  translations?: Record<string, CachedMongoTranslation>;
   moderationStatus?: "visible" | "pending" | "flagged" | "hidden" | "removed";
   moderationFlags?: string[];
   locationDisplayEnabled?: boolean;
@@ -111,6 +118,101 @@ const REPORT_REASONS = [
   { id: "other", label: "Other" },
 ];
 
+const GTX_TIMEOUT_MS = 8000;
+
+const decodeHtmlEntities = (str: string): string => {
+  if (!str) return str;
+  return str
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+};
+
+const isStaleMockText = (text: string, provider?: string): boolean =>
+  provider === "mock" || /^\[.*?\]\s/.test(text);
+
+const getSessionTranslationKey = (
+  commentId: string,
+  targetLang: string,
+  editedAt?: string
+): string => {
+  const version = editedAt ? String(editedAt) : "unmodified";
+  return `yourtube:comment-translation:${commentId}:${targetLang}:${version}`;
+};
+
+const readSessionTranslation = (
+  commentId: string,
+  targetLang: string,
+  editedAt?: string
+): { translatedText: string; originalLang: string } | null => {
+  if (typeof window === "undefined" || !window.sessionStorage) return null;
+  try {
+    const raw = window.sessionStorage.getItem(
+      getSessionTranslationKey(commentId, targetLang, editedAt)
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed.translatedText === "string" &&
+      parsed.translatedText.trim() &&
+      !isStaleMockText(parsed.translatedText)
+    ) {
+      return {
+        translatedText: parsed.translatedText,
+        originalLang: typeof parsed.originalLang === "string" ? parsed.originalLang : "en",
+      };
+    }
+  } catch {
+    // Ignore storage read errors in restricted browser contexts
+  }
+  return null;
+};
+
+const writeSessionTranslation = (
+  commentId: string,
+  targetLang: string,
+  editedAt: string | undefined,
+  value: { translatedText: string; originalLang: string }
+) => {
+  if (typeof window === "undefined" || !window.sessionStorage) return;
+  try {
+    window.sessionStorage.setItem(
+      getSessionTranslationKey(commentId, targetLang, editedAt),
+      JSON.stringify(value)
+    );
+  } catch {
+    // Ignore quota / private mode storage errors
+  }
+};
+
+const getValidMongoTranslation = (
+  comment: Comment,
+  targetLang: string
+): { translatedText: string; originalLang: string } | null => {
+  const entry = comment.translations?.[targetLang];
+  if (!entry || typeof entry.text !== "string" || !entry.text.trim()) {
+    return null;
+  }
+  if (isStaleMockText(entry.text, entry.provider)) {
+    return null;
+  }
+  if (comment.editedAt) {
+    const editedMs = new Date(comment.editedAt).getTime();
+    const translatedMs = entry.translatedAt ? new Date(entry.translatedAt).getTime() : NaN;
+    if (Number.isNaN(translatedMs) || Number.isNaN(editedMs) || editedMs > translatedMs) {
+      return null;
+    }
+  }
+  return {
+    translatedText: entry.text,
+    originalLang: comment.originalLanguage || "en",
+  };
+};
+
 const Comments = ({ videoId }: any) => {
   const { user } = useUser();
 
@@ -134,7 +236,7 @@ const Comments = ({ videoId }: any) => {
   const [editLocationEnabled, setEditLocationEnabled] = useState(false);
   const [editLocationText, setEditLocationText] = useState("");
 
-  // State: Translation (Key: commentId -> { translatedText, targetLang, originalLang, showingOriginal, loading, error })
+  // State: Translation (Key: commentId -> { translatedText, targetLang, originalLang, showingOriginal, loading, error, editedAt })
   const [translations, setTranslations] = useState<
     Record<
       string,
@@ -145,6 +247,7 @@ const Comments = ({ videoId }: any) => {
         showingOriginal: boolean;
         loading: boolean;
         error?: string | null;
+        editedAt?: string;
       }
     >
   >({});
@@ -377,16 +480,75 @@ const Comments = ({ videoId }: any) => {
     }
   };
 
-  // 5. Translation
+  // 5. Translation (Browser-side Google GTX + MongoDB/sessionStorage caching)
   const handleTranslate = async (comment: Comment) => {
-    const targetLang = selectedTargetLangs[comment._id] || "en";
+    const targetLang = (selectedTargetLangs[comment._id] || "en").toLowerCase().trim();
+    const editedVersion = comment.editedAt ? String(comment.editedAt) : "";
 
-    // Check if we already have this translation stored in local component state
+    // Tier 1: Local component state (invalidated if comment was edited)
     const currentTrans = translations[comment._id];
-    if (currentTrans && currentTrans.targetLang === targetLang && currentTrans.translatedText) {
+    if (
+      currentTrans &&
+      currentTrans.targetLang === targetLang &&
+      currentTrans.translatedText &&
+      (currentTrans.editedAt || "") === editedVersion
+    ) {
       setTranslations((prev) => ({
         ...prev,
         [comment._id]: { ...currentTrans, showingOriginal: false, error: null },
+      }));
+      return;
+    }
+
+    // Tier 2: sessionStorage cache (keyed by commentId, targetLang, and editedAt)
+    const sessionCached = readSessionTranslation(comment._id, targetLang, comment.editedAt);
+    if (sessionCached) {
+      setTranslations((prev) => ({
+        ...prev,
+        [comment._id]: {
+          translatedText: sessionCached.translatedText,
+          targetLang,
+          originalLang: sessionCached.originalLang || comment.originalLanguage || "en",
+          showingOriginal: false,
+          loading: false,
+          error: null,
+          editedAt: editedVersion,
+        },
+      }));
+      return;
+    }
+
+    // Tier 3: Pre-loaded MongoDB cached translation (respecting editedAt and stale mock checks)
+    const mongoCached = getValidMongoTranslation(comment, targetLang);
+    if (mongoCached) {
+      writeSessionTranslation(comment._id, targetLang, comment.editedAt, mongoCached);
+      setTranslations((prev) => ({
+        ...prev,
+        [comment._id]: {
+          translatedText: mongoCached.translatedText,
+          targetLang,
+          originalLang: mongoCached.originalLang,
+          showingOriginal: false,
+          loading: false,
+          error: null,
+          editedAt: editedVersion,
+        },
+      }));
+      return;
+    }
+
+    if (!comment.commentbody || !comment.commentbody.trim()) {
+      setTranslations((prev) => ({
+        ...prev,
+        [comment._id]: {
+          translatedText: "",
+          targetLang,
+          originalLang: comment.originalLanguage || "en",
+          showingOriginal: true,
+          loading: false,
+          error: "Translation failed. Please try again later.",
+          editedAt: editedVersion,
+        },
       }));
       return;
     }
@@ -400,41 +562,98 @@ const Comments = ({ videoId }: any) => {
         showingOriginal: false,
         loading: true,
         error: null,
+        editedAt: editedVersion,
       },
     }));
 
-    try {
-      const res = await axiosInstance.post(`/comment/${comment._id}/translate`, { targetLang });
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-      if (res.data?.translatedText) {
-        setTranslations((prev) => ({
-          ...prev,
-          [comment._id]: {
-            translatedText: res.data.translatedText,
-            targetLang,
-            originalLang: res.data.originalLanguage || comment.originalLanguage || "en",
-            showingOriginal: false,
-            loading: false,
-            error: null,
-          },
-        }));
-      } else {
-        setTranslations((prev) => ({
-          ...prev,
-          [comment._id]: {
-            translatedText: "",
-            targetLang,
-            originalLang: comment.originalLanguage || "en",
-            showingOriginal: true,
-            loading: false,
-            error: "Translation failed. Please try again later.",
-          },
-        }));
+    try {
+      const gtxUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(
+        targetLang
+      )}&dt=t&q=${encodeURIComponent(comment.commentbody)}`;
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          controller.abort();
+          reject(new Error("TRANSLATION_TIMEOUT"));
+        }, GTX_TIMEOUT_MS);
+      });
+
+      const response = await Promise.race([
+        fetch(gtxUrl, {
+          method: "GET",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          signal: controller.signal,
+        }),
+        timeoutPromise,
+      ]);
+
+      if (response.status === 429) {
+        throw new Error("TRANSLATION_RATE_LIMITED");
       }
+      if (!response.ok) {
+        throw new Error("TRANSLATION_HTTP_ERROR");
+      }
+
+      const contentType = response.headers?.get?.("content-type") || "";
+      const rawText = await response.text();
+      const trimmedLower = rawText.trim().toLowerCase();
+      if (
+        contentType.toLowerCase().includes("text/html") ||
+        trimmedLower.startsWith("<!doctype") ||
+        trimmedLower.startsWith("<html")
+      ) {
+        throw new Error("TRANSLATION_HTML_RESPONSE");
+      }
+
+      const data = JSON.parse(rawText);
+      if (!Array.isArray(data) || !Array.isArray(data[0])) {
+        throw new Error("TRANSLATION_INVALID_STRUCTURE");
+      }
+
+      const combinedText = data[0]
+        .filter((segment: unknown) => Array.isArray(segment) && typeof segment[0] === "string")
+        .map((segment: unknown[]) => segment[0] as string)
+        .join("");
+
+      if (!combinedText.trim()) {
+        throw new Error("TRANSLATION_EMPTY");
+      }
+
+      const translatedText = decodeHtmlEntities(combinedText);
+      const originalLang =
+        typeof data[2] === "string" && data[2].trim()
+          ? data[2]
+          : comment.originalLanguage || "en";
+
+      writeSessionTranslation(comment._id, targetLang, comment.editedAt, {
+        translatedText,
+        originalLang,
+      });
+
+      setTranslations((prev) => ({
+        ...prev,
+        [comment._id]: {
+          translatedText,
+          targetLang,
+          originalLang,
+          showingOriginal: false,
+          loading: false,
+          error: null,
+          editedAt: editedVersion,
+        },
+      }));
     } catch (error: any) {
-      const errMsg =
-        error.response?.data?.message ||
-        "Translation failed. Please try again later.";
+      let errMsg = "Translation failed. Please try again later.";
+      if (error?.message === "TRANSLATION_RATE_LIMITED") {
+        errMsg = "Translation service is busy right now. Please try again in a moment.";
+      } else if (error?.name === "AbortError" || error?.message === "TRANSLATION_TIMEOUT") {
+        errMsg = "Translation request timed out. Please try again.";
+      }
+
       setTranslations((prev) => ({
         ...prev,
         [comment._id]: {
@@ -444,8 +663,13 @@ const Comments = ({ videoId }: any) => {
           showingOriginal: true,
           loading: false,
           error: errMsg,
+          editedAt: editedVersion,
         },
       }));
+    } finally {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+      }
     }
   };
 
