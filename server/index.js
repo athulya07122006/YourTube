@@ -33,6 +33,9 @@ import { streamVideo, isR2Configured } from "./services/storageService.js";
 
 const app = express();
 
+// Trust the first reverse-proxy hop (Render / Vercel / CDN) for accurate req.ip and rate-limiting
+app.set("trust proxy", 1);
+
 // Configurable CORS allowlist
 const configuredOrigins = (
   process.env.CORS_ALLOWED_ORIGINS ||
@@ -117,10 +120,9 @@ app.use(
       "Authorization",
       "X-Razorpay-Signature",
       "x-device-id",
-      "x-test-city",
-      "x-test-state",
-      "x-test-country",
-      "x-test-ip",
+      ...(process.env.NODE_ENV === "test"
+        ? ["x-test-city", "x-test-state", "x-test-country", "x-test-ip"]
+        : []),
     ],
   })
 );

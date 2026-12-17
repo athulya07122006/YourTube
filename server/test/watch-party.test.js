@@ -16,6 +16,9 @@ import User from "../Modals/Auth.js";
 import video from "../Modals/video.js";
 import WatchParty from "../Modals/WatchParty.js";
 import WatchPartyMessage from "../Modals/WatchPartyMessage.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const trustedReq = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runWatchPartyTests() {
   console.log("==================================================");
@@ -58,6 +61,10 @@ async function runWatchPartyTests() {
       channelname: "Outsider Channel",
     });
 
+    await trustDeviceForUser(hostUser._id);
+    await trustDeviceForUser(participantUser._id);
+    await trustDeviceForUser(outsiderUser._id);
+
     testVideoDoc = await video.create({
       videotitle: "Super Synchronized Nature Video",
       filename: "test_nature_video.mp4",
@@ -86,20 +93,20 @@ async function runWatchPartyTests() {
     console.log("👉 [2/8] Testing Watch Party Creation & Authorization...");
 
     // 2a. Unauthenticated creation rejected
-    const unauthRes = await request(app)
+    const unauthRes = await trustedReq(app)
       .post("/watch-party/create")
       .send({ videoId: testVideoDoc._id });
     assert.strictEqual(unauthRes.status, 401, "Unauthenticated create returns 401");
 
     // 2b. Missing / invalid videoId rejected
-    const badVideoRes = await request(app)
+    const badVideoRes = await trustedReq(app)
       .post("/watch-party/create")
       .set("Authorization", `Bearer test-token-${hostUser.email}`)
       .send({ videoId: "invalid_id_format" });
     assert.strictEqual(badVideoRes.status, 400, "Invalid video ID returns 400");
 
     // 2c. Successful creation
-    const createRes = await request(app)
+    const createRes = await trustedReq(app)
       .post("/watch-party/create")
       .set("Authorization", `Bearer test-token-${hostUser.email}`)
       .send({
@@ -121,14 +128,14 @@ async function runWatchPartyTests() {
     console.log("\n👉 [3/8] Testing Party Joining via Invite Code & Party ID...");
 
     // 3a. Invalid code returns 404
-    const badCodeRes = await request(app)
+    const badCodeRes = await trustedReq(app)
       .post("/watch-party/join")
       .set("Authorization", `Bearer test-token-${participantUser.email}`)
       .send({ inviteCode: "NONEXISTENT" });
     assert.strictEqual(badCodeRes.status, 404, "Invalid invite code returns 404");
 
     // 3b. Valid join via invite code
-    const joinCodeRes = await request(app)
+    const joinCodeRes = await trustedReq(app)
       .post("/watch-party/join")
       .set("Authorization", `Bearer test-token-${participantUser.email}`)
       .send({ inviteCode: createdParty.inviteCode });
@@ -136,7 +143,7 @@ async function runWatchPartyTests() {
     assert.strictEqual(joinCodeRes.body.party.participants.length, 2);
 
     // 3c. Valid join via partyId (idempotent for already joined user)
-    const joinIdRes = await request(app)
+    const joinIdRes = await trustedReq(app)
       .post("/watch-party/join")
       .set("Authorization", `Bearer test-token-${participantUser.email}`)
       .send({ partyId: createdParty.partyId });
@@ -147,13 +154,13 @@ async function runWatchPartyTests() {
     // 4. Test Party State Retrieval & Message History
     console.log("\n👉 [4/8] Testing State Retrieval & Chat Endpoints...");
 
-    const getRes = await request(app)
+    const getRes = await trustedReq(app)
       .get(`/watch-party/${createdParty.partyId}`)
       .set("Authorization", `Bearer test-token-${participantUser.email}`);
     assert.strictEqual(getRes.status, 200);
     assert.strictEqual(getRes.body.party.title, "Nature Movie Night");
 
-    const messagesRes = await request(app)
+    const messagesRes = await trustedReq(app)
       .get(`/watch-party/${createdParty.partyId}/messages`)
       .set("Authorization", `Bearer test-token-${participantUser.email}`);
     assert.strictEqual(messagesRes.status, 200);
@@ -165,34 +172,34 @@ async function runWatchPartyTests() {
     console.log("\n👉 [5/8] Testing Host Moderation Permissions...");
 
     // 5a. Non-host cannot remove participant (403)
-    const nonHostKick = await request(app)
+    const nonHostKick = await trustedReq(app)
       .post(`/watch-party/${createdParty.partyId}/remove-participant`)
       .set("Authorization", `Bearer test-token-${participantUser.email}`)
       .send({ targetUserId: hostUser._id });
     assert.strictEqual(nonHostKick.status, 403, "Non-host kick rejected with 403");
 
     // 5b. Host cannot remove self (400)
-    const hostKickSelf = await request(app)
+    const hostKickSelf = await trustedReq(app)
       .post(`/watch-party/${createdParty.partyId}/remove-participant`)
       .set("Authorization", `Bearer test-token-${hostUser.email}`)
       .send({ targetUserId: hostUser._id });
     assert.strictEqual(hostKickSelf.status, 400, "Host removing self rejected with 400");
 
     // 5c. Host can remove participant (200)
-    const hostKickUser = await request(app)
+    const hostKickUser = await trustedReq(app)
       .post(`/watch-party/${createdParty.partyId}/remove-participant`)
       .set("Authorization", `Bearer test-token-${hostUser.email}`)
       .send({ targetUserId: participantUser._id });
     assert.strictEqual(hostKickUser.status, 200, "Host remove participant succeeds with 200");
 
     // Re-join participant for subsequent socket tests
-    await request(app)
+    await trustedReq(app)
       .post("/watch-party/join")
       .set("Authorization", `Bearer test-token-${participantUser.email}`)
       .send({ partyId: createdParty.partyId });
 
     // 5d. Non-host cannot end party (403)
-    const nonHostEnd = await request(app)
+    const nonHostEnd = await trustedReq(app)
       .post(`/watch-party/${createdParty.partyId}/end`)
       .set("Authorization", `Bearer test-token-${participantUser.email}`);
     assert.strictEqual(nonHostEnd.status, 403, "Non-host end party rejected with 403");
@@ -202,12 +209,12 @@ async function runWatchPartyTests() {
     console.log("\n👉 [6/8] Testing Socket.IO Real-Time Playback Synchronization (Play/Pause/Seek)...");
 
     const hostSocket = ClientIO(`http://localhost:${serverPort}`, {
-      auth: { token: `test-token-${hostUser.email}` },
+      auth: { token: `test-token-${hostUser.email}`, deviceId: TEST_DEVICE_ID },
       transports: ["websocket"],
     });
 
     const friendSocket = ClientIO(`http://localhost:${serverPort}`, {
-      auth: { token: `test-token-${participantUser.email}` },
+      auth: { token: `test-token-${participantUser.email}`, deviceId: TEST_DEVICE_ID },
       transports: ["websocket"],
     });
 

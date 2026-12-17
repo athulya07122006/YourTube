@@ -15,6 +15,9 @@ import Comment from "../Modals/comment.js";
 import CommentReaction from "../Modals/commentReaction.js";
 import CommentReport from "../Modals/commentReport.js";
 import ModerationLog from "../Modals/moderationLog.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const requestWithTrusted = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runComprehensiveCommentTests() {
   console.log("==================================================================");
@@ -56,6 +59,10 @@ async function runComprehensiveCommentTests() {
       isModerator: true,
     });
 
+    await trustDeviceForUser(userAlice._id);
+    await trustDeviceForUser(userBob._id);
+    await trustDeviceForUser(userModerator._id);
+
     testVideo = await Video.create({
       videotitle: "React 19 & Next.js Tutorial",
       filename: "tutorial.mp4",
@@ -72,7 +79,7 @@ async function runComprehensiveCommentTests() {
     // TEST 1: Authenticated comment creation
     // -------------------------------------------------------------
     console.log("👉 [1/24] Testing Authenticated comment creation...");
-    const postRes = await request(app)
+    const postRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-alice@example.com")
       .send({
@@ -91,7 +98,7 @@ async function runComprehensiveCommentTests() {
     // TEST 2: Unauthenticated comment rejection
     // -------------------------------------------------------------
     console.log("👉 [2/24] Testing Unauthenticated comment rejection...");
-    const unauthRes = await request(app)
+    const unauthRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .send({
         videoid: testVideo._id,
@@ -106,7 +113,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [3/24] Testing Multilingual comment storage & language detection...");
     // 3a. Malayalam comment
-    const mlRes = await request(app)
+    const mlRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -117,7 +124,7 @@ async function runComprehensiveCommentTests() {
     assert.strictEqual(mlRes.body.data.originalLanguage, "ml", "Should detect Malayalam (ml)");
 
     // 3b. Hindi comment
-    const hiRes = await request(app)
+    const hiRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -145,7 +152,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [5/24] Testing Translation request and caching...");
     // 5a. First translation call (should execute provider and cache)
-    const transRes1 = await request(app)
+    const transRes1 = await requestWithTrusted(app)
       .post(`/comment/${mlRes.body.data._id}/translate`)
       .send({ targetLang: "en" });
 
@@ -154,7 +161,7 @@ async function runComprehensiveCommentTests() {
     assert.strictEqual(transRes1.body.fromCache, false, "First call must not be from cache");
 
     // 5b. Second translation call (should serve from cache)
-    const transRes2 = await request(app)
+    const transRes2 = await requestWithTrusted(app)
       .post(`/comment/${mlRes.body.data._id}/translate`)
       .send({ targetLang: "en" });
 
@@ -174,7 +181,7 @@ async function runComprehensiveCommentTests() {
     const oldProvider = process.env.TRANSLATION_PROVIDER;
     process.env.TRANSLATION_PROVIDER = "unconfigured_provider";
 
-    const failTransRes = await request(app)
+    const failTransRes = await requestWithTrusted(app)
       .post(`/comment/${mlRes.body.data._id}/translate`)
       .send({ targetLang: "es" });
 
@@ -187,7 +194,7 @@ async function runComprehensiveCommentTests() {
     // TEST 7: Abusive-word detection
     // -------------------------------------------------------------
     console.log("👉 [7/24] Testing Abusive-word detection (English & Multilingual)...");
-    const abusiveRes = await request(app)
+    const abusiveRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -203,7 +210,7 @@ async function runComprehensiveCommentTests() {
     // TEST 8: Spam detection (Duplicate identical comment)
     // -------------------------------------------------------------
     console.log("👉 [8/24] Testing Spam detection (Duplicate comment)...");
-    const spamRes = await request(app)
+    const spamRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-alice@example.com")
       .send({
@@ -219,7 +226,7 @@ async function runComprehensiveCommentTests() {
     // TEST 9: Repeated special-character detection & blocking
     // -------------------------------------------------------------
     console.log("👉 [9/24] Testing Repeated special-character detection & automatic blocking...");
-    const symbolRes = await request(app)
+    const symbolRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -235,7 +242,7 @@ async function runComprehensiveCommentTests() {
     // TEST 10: Legitimate multilingual text acceptance
     // -------------------------------------------------------------
     console.log("👉 [10/24] Testing Legitimate multilingual text acceptance...");
-    const legitRes = await request(app)
+    const legitRes = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -251,7 +258,7 @@ async function runComprehensiveCommentTests() {
     // TEST 11: Like functionality
     // -------------------------------------------------------------
     console.log("👉 [11/24] Testing Like functionality...");
-    const likeRes = await request(app)
+    const likeRes = await requestWithTrusted(app)
       .post(`/comment/${comment1._id}/react`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ reactionType: "like" });
@@ -266,7 +273,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [12/24] Testing Dislike functionality...");
     const targetForDislike = legitRes.body.data;
-    const dislikeRes = await request(app)
+    const dislikeRes = await requestWithTrusted(app)
       .post(`/comment/${targetForDislike._id}/react`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ reactionType: "dislike" });
@@ -281,7 +288,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [13/24] Testing Switching from like to dislike...");
     // Bob originally liked comment1; now Bob switches to dislike
-    const switchRes = await request(app)
+    const switchRes = await requestWithTrusted(app)
       .post(`/comment/${comment1._id}/react`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ reactionType: "dislike" });
@@ -297,7 +304,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [14/24] Testing Duplicate reaction prevention & toggle off...");
     // Bob clicks dislike again on comment1 (toggling it off)
-    const toggleOffRes = await request(app)
+    const toggleOffRes = await requestWithTrusted(app)
       .post(`/comment/${comment1._id}/react`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ reactionType: "dislike" });
@@ -318,7 +325,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [15/24 & 16/24] Testing Report creation & Duplicate report prevention...");
     // Bob reports comment1
-    const reportRes1 = await request(app)
+    const reportRes1 = await requestWithTrusted(app)
       .post(`/comment/${comment1._id}/report`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -331,7 +338,7 @@ async function runComprehensiveCommentTests() {
     console.log("   ✅ Report created and saved successfully.");
 
     // Bob tries reporting the same comment again
-    const reportRes2 = await request(app)
+    const reportRes2 = await requestWithTrusted(app)
       .post(`/comment/${comment1._id}/report`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -366,7 +373,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [19/24] Testing Unauthorized comment editing rejection...");
     // Bob attempts to edit Alice's comment
-    const unauthEditRes = await request(app)
+    const unauthEditRes = await requestWithTrusted(app)
       .patch(`/comment/${comment1._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ commentbody: "Hacked by Bob" });
@@ -379,7 +386,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [20/24] Testing Unauthorized deletion rejection...");
     // Bob attempts to delete Alice's comment
-    const unauthDelRes = await request(app)
+    const unauthDelRes = await requestWithTrusted(app)
       .delete(`/comment/${comment1._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com");
 
@@ -391,7 +398,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [21/24] Testing Unauthorized moderator access rejection...");
     // Alice (regular user) attempts to access moderator queue
-    const unauthModRes = await request(app)
+    const unauthModRes = await requestWithTrusted(app)
       .get("/comment/moderation/queue")
       .set("Authorization", "Bearer test-token-alice@example.com");
 
@@ -403,7 +410,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [22/24] Testing Moderator review actions & audit log...");
     // Moderator fetches queue
-    const modQueueRes = await request(app)
+    const modQueueRes = await requestWithTrusted(app)
       .get("/comment/moderation/queue")
       .set("Authorization", "Bearer test-token-moderator@yourtube.com");
 
@@ -411,7 +418,7 @@ async function runComprehensiveCommentTests() {
     assert(modQueueRes.body.queue.length >= 1, "Reported comment must appear in queue");
 
     // Moderator hides the comment
-    const modActionRes = await request(app)
+    const modActionRes = await requestWithTrusted(app)
       .patch(`/comment/moderation/${comment1._id}`)
       .set("Authorization", "Bearer test-token-moderator@yourtube.com")
       .send({
@@ -430,7 +437,7 @@ async function runComprehensiveCommentTests() {
     console.log("   ✅ Moderator action 'hide_comment' executed and logged in ModerationLog.");
 
     // Moderator restores comment
-    const restoreRes = await request(app)
+    const restoreRes = await requestWithTrusted(app)
       .patch(`/comment/moderation/${comment1._id}`)
       .set("Authorization", "Bearer test-token-moderator@yourtube.com")
       .send({ action: "restore_comment", reason: "Found compliant upon review" });
@@ -444,7 +451,7 @@ async function runComprehensiveCommentTests() {
     // -------------------------------------------------------------
     console.log("👉 [23/24] Testing Optional location privacy...");
     // 23a. Post with locationDisplayEnabled: false -> location must NOT be exposed
-    const privateLocationPost = await request(app)
+    const privateLocationPost = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -455,7 +462,7 @@ async function runComprehensiveCommentTests() {
       });
 
     assert.strictEqual(privateLocationPost.status, 200);
-    const getCommentsRes = await request(app).get(`/comment/${testVideo._id}`);
+    const getCommentsRes = await requestWithTrusted(app).get(`/comment/${testVideo._id}`);
     const foundPrivate = getCommentsRes.body.find(
       (c) => c._id === privateLocationPost.body.data._id
     );
@@ -466,7 +473,7 @@ async function runComprehensiveCommentTests() {
     );
 
     // 23b. Post with locationDisplayEnabled: true
-    const publicLocationPost = await request(app)
+    const publicLocationPost = await requestWithTrusted(app)
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -477,7 +484,7 @@ async function runComprehensiveCommentTests() {
       });
 
     assert.strictEqual(publicLocationPost.status, 200);
-    const getCommentsRes2 = await request(app).get(`/comment/${testVideo._id}`);
+    const getCommentsRes2 = await requestWithTrusted(app).get(`/comment/${testVideo._id}`);
     const foundPublic = getCommentsRes2.body.find(
       (c) => c._id === publicLocationPost.body.data._id
     );
@@ -499,7 +506,7 @@ async function runComprehensiveCommentTests() {
       updatedAt: new Date(),
     });
 
-    const legacyGetRes = await request(app).get(`/comment/${testVideo._id}`);
+    const legacyGetRes = await requestWithTrusted(app).get(`/comment/${testVideo._id}`);
     assert.strictEqual(legacyGetRes.status, 200);
     const foundLegacy = legacyGetRes.body.find(
       (c) => c._id.toString() === legacyComment.insertedId.toString()

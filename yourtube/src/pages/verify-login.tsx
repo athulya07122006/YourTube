@@ -22,6 +22,8 @@ interface ChallengeData {
   };
   emailSent?: boolean;
   deliveryFailed?: boolean;
+  deliveryError?: string;
+  message?: string;
   _testOtp?: string; // provided only in test environments
 }
 
@@ -59,7 +61,11 @@ export default function VerifyLoginPage() {
 
         if (parsed.emailSent === false || parsed.deliveryFailed) {
           setCooldown(0);
-          setErrorMsg("Unable to send the OTP right now. Please try again later.");
+          setErrorMsg(
+            parsed.deliveryError ||
+              parsed.message ||
+              "Unable to send the OTP right now. Please try again later."
+          );
         } else if (typeof parsed.cooldownSeconds === "number") {
           setCooldown(parsed.cooldownSeconds);
         }
@@ -220,16 +226,21 @@ export default function VerifyLoginPage() {
       );
 
       if (res.data?.success && res.data?.emailSent !== false) {
+        const nextDestination = res.data?.maskedDestination || challenge.maskedDestination;
         const updatedChallenge = {
           ...challenge,
+          maskedDestination: nextDestination,
+          expiresAt: res.data?.expiresAt || challenge.expiresAt,
           emailSent: true,
           deliveryFailed: false,
+          deliveryError: undefined,
+          message: undefined,
         };
         setChallenge(updatedChallenge);
         if (typeof window !== "undefined") {
           sessionStorage.setItem("otp_challenge", JSON.stringify(updatedChallenge));
         }
-        toast.success(`New verification code sent to ${challenge.maskedDestination}`);
+        toast.success(`New verification code sent to ${nextDestination}`);
         setCooldown(60);
         setSecondsRemaining(300);
         setOtpDigits(["", "", "", "", "", ""]);
@@ -239,6 +250,9 @@ export default function VerifyLoginPage() {
         setErrorMsg(res.data?.error || res.data?.message || "Unable to send the OTP right now. Please try again later.");
       }
     } catch (err: any) {
+      if (err.response?.status === 503 || err.response?.data?.deliveryFailed) {
+        setCooldown(0);
+      }
       if (!err.response || err.code === "ERR_NETWORK" || err.message?.toLowerCase().includes("network")) {
         setErrorMsg("Something went wrong. Please check your connection and try again.");
       } else if (err.response?.status === 429) {

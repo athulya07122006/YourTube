@@ -3,14 +3,55 @@ import User from "../Modals/Auth.js";
 import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import { resolveTheme } from "../services/themeService.js";
 
+const sanitizePrivateAuthFields = (userDoc) => {
+  if (!userDoc) return null;
+  const obj = typeof userDoc.toObject === "function" ? userDoc.toObject() : { ...userDoc };
+  delete obj.phoneNumber;
+  delete obj.firebaseUid;
+  delete obj.__v;
+  return obj;
+};
+
 /**
  * Login / Register user with Firebase Google Auth verification
  */
 export const login = async (req, res) => {
   try {
-    // If request already passed through verifyAuth middleware
+    // If request already passed through optionalAuth/verifyAuth middleware
     if (req.user) {
-      return res.status(200).json({ result: req.user });
+      let updated = false;
+      const verifiedUid = req.firebaseUser?.uid;
+      const verifiedPicture = req.firebaseUser?.picture;
+
+      if (verifiedUid && req.user.firebaseUid !== verifiedUid) {
+        const uidInUse = await User.exists({
+          firebaseUid: verifiedUid,
+          _id: { $ne: req.user._id },
+        });
+        if (!uidInUse) {
+          req.user.firebaseUid = verifiedUid;
+          updated = true;
+        }
+      }
+      if (verifiedPicture && !req.user.image) {
+        req.user.image = verifiedPicture;
+        updated = true;
+      }
+      if (!req.user.themePreference) {
+        req.user.themePreference = "auto";
+        req.user.resolvedTheme = resolveTheme("auto");
+        updated = true;
+      } else if (req.user.themePreference === "auto") {
+        const currentTheme = resolveTheme("auto");
+        if (req.user.resolvedTheme !== currentTheme) {
+          req.user.resolvedTheme = currentTheme;
+          updated = true;
+        }
+      }
+      if (updated) {
+        await req.user.save();
+      }
+      return res.status(200).json({ result: sanitizePrivateAuthFields(req.user) });
     }
 
     // Check for Bearer token in headers
@@ -41,9 +82,9 @@ export const login = async (req, res) => {
         image = decodedToken.picture;
         firebaseUid = decodedToken.uid;
       }
-    } else if (process.env.NODE_ENV === "development" && req.body.email) {
+    } else if (process.env.NODE_ENV === "development" && req.body?.email) {
       // In development fallback if client hasn't obtained token yet
-      email = req.body.email.toLowerCase();
+      email = String(req.body.email).trim().toLowerCase();
       name = req.body.name;
       image = req.body.image;
     } else {
@@ -54,9 +95,10 @@ export const login = async (req, res) => {
       return res.status(400).json({ message: "Valid email is required." });
     }
 
-    let existingUser = await User.findOne({
-      $or: [{ email }, ...(firebaseUid ? [{ firebaseUid }] : [])],
-    });
+    let existingUser = await User.findOne({ email });
+    if (!existingUser && firebaseUid) {
+      existingUser = await User.findOne({ firebaseUid });
+    }
 
     if (!existingUser) {
       const initialResolvedTheme = resolveTheme("auto");
@@ -69,12 +111,18 @@ export const login = async (req, res) => {
         themePreference: "auto",
         resolvedTheme: initialResolvedTheme,
       });
-      return res.status(201).json({ result: newUser });
+      return res.status(201).json({ result: sanitizePrivateAuthFields(newUser) });
     } else {
       let updated = false;
-      if (firebaseUid && !existingUser.firebaseUid) {
-        existingUser.firebaseUid = firebaseUid;
-        updated = true;
+      if (firebaseUid && existingUser.firebaseUid !== firebaseUid) {
+        const uidInUse = await User.exists({
+          firebaseUid,
+          _id: { $ne: existingUser._id },
+        });
+        if (!uidInUse) {
+          existingUser.firebaseUid = firebaseUid;
+          updated = true;
+        }
       }
       if (image && !existingUser.image) {
         existingUser.image = image;
@@ -94,7 +142,7 @@ export const login = async (req, res) => {
       if (updated) {
         await existingUser.save();
       }
-      return res.status(200).json({ result: existingUser });
+      return res.status(200).json({ result: sanitizePrivateAuthFields(existingUser) });
     }
   } catch (error) {
     console.error("Login error:", error);
@@ -112,7 +160,11 @@ export const getuserbyid = async (req, res) => {
   }
 
   try {
-    const user = await User.findById(id).select("-__v");
+    const isSelf = Boolean(req.user && req.user._id.toString() === id);
+    const projection = isSelf
+      ? "-__v -phoneNumber -firebaseUid"
+      : "_id name channelname description image subscriberCount joinedon createdAt";
+    const user = await User.findById(id).select(projection);
     if (!user) {
       return res.status(404).json({ message: "User not found." });
     }
@@ -149,7 +201,7 @@ export const updateprofile = async (req, res) => {
       _id,
       { $set: updateData },
       { new: true, runValidators: true }
-    );
+    ).select("-__v -phoneNumber -firebaseUid");
 
     if (!updatedUser) {
       return res.status(404).json({ message: "User not found." });

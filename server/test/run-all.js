@@ -19,6 +19,8 @@ const testSuites = [
   "translation-fallback.test.js",
   "video-deletion.test.js",
   "uploads-deletion-guard.test.js",
+  "security-enforcement.test.js",
+  "otp-delivery-regression.test.js",
 ];
 
 async function runSuite(suiteFile) {

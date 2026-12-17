@@ -23,6 +23,11 @@ const otpChallengeSchema = new mongoose.Schema(
       enum: ["email", "sms"],
       default: "email",
     },
+    deliveryStatus: {
+      type: String,
+      enum: ["pending", "sent", "failed"],
+      default: "pending",
+    },
     destination: {
       type: String,
       required: true,

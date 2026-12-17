@@ -34,6 +34,9 @@ import {
   resolveSafeLocalVideoPaths,
   deleteLocalVideoFile,
 } from "../services/storageService.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const trustedReq = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runVideoDeletionTests() {
   console.log("==================================================================");
@@ -69,6 +72,9 @@ async function runVideoDeletionTests() {
       channelname: "Other Channel",
     });
 
+    await trustDeviceForUser(owner._id);
+    await trustDeviceForUser(attacker._id);
+
     // ------------------------------------------------------------------
     // 1. Auth, ID validation, 404 & non-owner 403 checks
     // ------------------------------------------------------------------
@@ -90,22 +96,22 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resNoAuth = await request(app).delete(`/video/${ownerLocalVideo._id}`);
+    const resNoAuth = await trustedReq(app).delete(`/video/${ownerLocalVideo._id}`);
     assert.strictEqual(resNoAuth.status, 401);
 
-    const resBadId = await request(app)
+    const resBadId = await trustedReq(app)
       .delete("/video/not-a-valid-objectid")
       .set("Authorization", ownerToken);
     assert.strictEqual(resBadId.status, 400);
 
     const missingId = new mongoose.Types.ObjectId();
-    const resMissing = await request(app)
+    const resMissing = await trustedReq(app)
       .delete(`/video/${missingId}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resMissing.status, 404);
 
     // Non-owner cannot delete even if spoofing uploader/userId in body
-    const resNonOwner = await request(app)
+    const resNonOwner = await trustedReq(app)
       .delete(`/video/${ownerLocalVideo._id}`)
       .set("Authorization", attackerToken)
       .send({ uploader: owner._id.toString(), userId: owner._id.toString() });
@@ -211,7 +217,7 @@ async function runVideoDeletionTests() {
       channelId: owner._id,
     });
 
-    const resDeleteLocal = await request(app)
+    const resDeleteLocal = await trustedReq(app)
       .delete(`/video/${ownerLocalVideo._id}`)
       .set("Authorization", ownerToken);
 
@@ -299,7 +305,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resDeleteR2 = await request(app)
+    const resDeleteR2 = await trustedReq(app)
       .delete(`/video/${r2Video._id}`)
       .set("Authorization", ownerToken);
 
@@ -330,7 +336,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resMissingR2 = await request(app)
+    const resMissingR2 = await trustedReq(app)
       .delete(`/video/${r2MissingObjVideo._id}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resMissingR2.status, 200);
@@ -373,7 +379,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resSharedDelete = await request(app)
+    const resSharedDelete = await trustedReq(app)
       .delete(`/video/${sharedA._id}`)
       .set("Authorization", ownerToken);
 
@@ -405,7 +411,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resR2Fail = await request(app)
+    const resR2Fail = await trustedReq(app)
       .delete(`/video/${failR2Video._id}`)
       .set("Authorization", ownerToken);
 
@@ -438,8 +444,8 @@ async function runVideoDeletionTests() {
     });
 
     const [raceRes1, raceRes2] = await Promise.all([
-      request(app).delete(`/video/${raceVideo._id}`).set("Authorization", ownerToken),
-      request(app).delete(`/video/${raceVideo._id}`).set("Authorization", ownerToken),
+      trustedReq(app).delete(`/video/${raceVideo._id}`).set("Authorization", ownerToken),
+      trustedReq(app).delete(`/video/${raceVideo._id}`).set("Authorization", ownerToken),
     ]);
 
     const statuses = [raceRes1.status, raceRes2.status].sort((a, b) => a - b);
@@ -447,7 +453,7 @@ async function runVideoDeletionTests() {
     assert(statuses[1] === 409 || statuses[1] === 404, `Expected second concurrent delete to get 409 or 404, got ${statuses[1]}`);
 
     // Subsequent double delete returns 404
-    const resDouble = await request(app)
+    const resDouble = await trustedReq(app)
       .delete(`/video/${raceVideo._id}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resDouble.status, 404);
@@ -472,7 +478,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resMissingLocal = await request(app)
+    const resMissingLocal = await trustedReq(app)
       .delete(`/video/${missingLocalVideo._id}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resMissingLocal.status, 200);
@@ -529,7 +535,7 @@ async function runVideoDeletionTests() {
 
     let resInterrupted;
     try {
-      resInterrupted = await request(app)
+      resInterrupted = await trustedReq(app)
         .delete(`/video/${partialVideo._id}`)
         .set("Authorization", ownerToken);
     } finally {
@@ -545,25 +551,25 @@ async function runVideoDeletionTests() {
     assert.strictEqual(tombstoned.status, "deleting", "Video must be marked status='deleting'");
 
     // All public / watch / stream / download / ads endpoints MUST exclude deleting videos
-    const listRes = await request(app).get("/video/getall");
+    const listRes = await trustedReq(app).get("/video/getall");
     assert(!listRes.body.some((v) => v._id === partialVideo._id.toString()), "Deleting video excluded from getall");
-    const searchRes = await request(app).get("/video/search?q=Interrupted");
+    const searchRes = await trustedReq(app).get("/video/search?q=Interrupted");
     assert(!searchRes.body.some((v) => v._id === partialVideo._id.toString()), "Deleting video excluded from search");
-    const channelRes = await request(app).get(`/video/channel/${owner._id}`);
+    const channelRes = await trustedReq(app).get(`/video/channel/${owner._id}`);
     assert(!channelRes.body.some((v) => v._id === partialVideo._id.toString()), "Deleting video excluded from channel list");
-    const getRes = await request(app).get(`/video/get/${partialVideo._id}`);
+    const getRes = await trustedReq(app).get(`/video/get/${partialVideo._id}`);
     assert.strictEqual(getRes.status, 404);
-    const streamRes = await request(app).get(`/video/stream/${partialVideo._id}`);
+    const streamRes = await trustedReq(app).get(`/video/stream/${partialVideo._id}`);
     assert.strictEqual(streamRes.status, 404);
-    const streamKeyRes = await request(app).get(`/video/stream-key/${encodeURIComponent("videos/twophase.mp4")}`);
+    const streamKeyRes = await trustedReq(app).get(`/video/stream-key/${encodeURIComponent("videos/twophase.mp4")}`);
     assert.strictEqual(streamKeyRes.status, 404);
-    const dlRes = await request(app).post(`/download/${partialVideo._id}`).set("Authorization", ownerToken);
+    const dlRes = await trustedReq(app).post(`/download/${partialVideo._id}`).set("Authorization", ownerToken);
     assert.strictEqual(dlRes.status, 404);
-    const adRes = await request(app).get(`/video/${partialVideo._id}/ad-decision`);
+    const adRes = await trustedReq(app).get(`/video/${partialVideo._id}/ad-decision`);
     assert.strictEqual(adRes.status, 404);
 
     // Retry interrupted deletion -> succeeds cleanly
-    const resRetry = await request(app)
+    const resRetry = await trustedReq(app)
       .delete(`/video/${partialVideo._id}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resRetry.status, 200);
@@ -607,7 +613,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resR2Norm = await request(app)
+    const resR2Norm = await trustedReq(app)
       .delete(`/video/${r2Norm1._id}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resR2Norm.status, 200);
@@ -643,7 +649,7 @@ async function runVideoDeletionTests() {
       uploader: owner._id,
     });
 
-    const resLocNorm = await request(app)
+    const resLocNorm = await trustedReq(app)
       .delete(`/video/${locNorm1._id}`)
       .set("Authorization", ownerToken);
     assert.strictEqual(resLocNorm.status, 200);
@@ -682,7 +688,7 @@ async function runVideoDeletionTests() {
     });
 
     const clientSocket = ClientIO(`http://127.0.0.1:${port}`, {
-      auth: { token: "test-token-attacker@example.com" },
+      auth: { token: "test-token-attacker@example.com", deviceId: TEST_DEVICE_ID },
       transports: ["websocket"],
     });
 
@@ -705,7 +711,7 @@ async function runVideoDeletionTests() {
         });
       });
 
-      const resWpDelete = await request(app)
+      const resWpDelete = await trustedReq(app)
         .delete(`/video/${partyVideo._id}`)
         .set("Authorization", ownerToken);
       assert.strictEqual(resWpDelete.status, 200);

@@ -14,6 +14,9 @@ import Comment from "../Modals/comment.js";
 import CommentReport from "../Modals/commentReport.js";
 import ChannelSubscription from "../Modals/channelSubscription.js";
 import ModerationLog from "../Modals/moderationLog.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const trustedReq = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runSubscriptionAndModerationTests() {
   console.log("===============================================================");
@@ -60,6 +63,10 @@ async function runSubscriptionAndModerationTests() {
       role: "user",
     });
 
+    await trustDeviceForUser(accountA._id);
+    await trustDeviceForUser(accountB._id);
+    await trustDeviceForUser(accountC._id);
+
     // Account A uploads a video
     videoA = await Video.create({
       videotitle: "TypeScript Masterclass 2026",
@@ -80,7 +87,7 @@ async function runSubscriptionAndModerationTests() {
     // -------------------------------------------------------------
     console.log("👉 [2/7] TEST 1: SUBSCRIBE WORKFLOW...");
     // 1. Initial check: Account A subscriber count should be 0
-    const initialStatusRes = await request(app)
+    const initialStatusRes = await trustedReq(app)
       .get(`/subscription/status/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountB.email}`);
 
@@ -89,7 +96,7 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(initialStatusRes.body.subscriberCount, 0);
 
     // 2. Prevent self-subscription: Account A cannot subscribe to Account A
-    const selfSubRes = await request(app)
+    const selfSubRes = await trustedReq(app)
       .post(`/subscription/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountA.email}`);
     assert.strictEqual(selfSubRes.status, 400);
@@ -97,12 +104,12 @@ async function runSubscriptionAndModerationTests() {
     console.log("   ✅ Self-subscription properly rejected with 400.");
 
     // 3. Unauthenticated subscription rejected
-    const unauthSub = await request(app).post(`/subscription/${accountA._id}`);
+    const unauthSub = await trustedReq(app).post(`/subscription/${accountA._id}`);
     assert.strictEqual(unauthSub.status, 401);
     console.log("   ✅ Unauthenticated subscription properly rejected with 401.");
 
     // 4. Account B subscribes to Account A
-    const subRes = await request(app)
+    const subRes = await trustedReq(app)
       .post(`/subscription/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountB.email}`);
 
@@ -112,7 +119,7 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(subRes.body.subscriberCount, 1);
 
     // Verify status endpoint reflects Subscribed = true
-    const checkSubRes = await request(app)
+    const checkSubRes = await trustedReq(app)
       .get(`/subscription/status/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountB.email}`);
 
@@ -120,13 +127,13 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(checkSubRes.body.subscriberCount, 1);
 
     // Duplicate subscription check: Calling subscribe again should not create duplicate record
-    const duplicateSubRes = await request(app)
+    const duplicateSubRes = await trustedReq(app)
       .post(`/subscription/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountB.email}`);
     assert.strictEqual(duplicateSubRes.body.subscriberCount, 1, "Count must remain 1 without duplicate");
 
     // 5. Account A checks their Creator Subscribers section
-    const creatorSubsRes = await request(app)
+    const creatorSubsRes = await trustedReq(app)
       .get("/subscription/creator/subscribers")
       .set("Authorization", `Bearer test-token-${accountA.email}`);
 
@@ -145,7 +152,7 @@ async function runSubscriptionAndModerationTests() {
     // -------------------------------------------------------------
     console.log("👉 [3/7] TEST 2: UNSUBSCRIBE WORKFLOW...");
     // Account B unsubscribes from Account A
-    const unsubRes = await request(app)
+    const unsubRes = await trustedReq(app)
       .delete(`/subscription/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountB.email}`);
 
@@ -155,14 +162,14 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(unsubRes.body.subscriberCount, 0);
 
     // Verify status endpoint reflects isSubscribed = false
-    const afterUnsubStatus = await request(app)
+    const afterUnsubStatus = await trustedReq(app)
       .get(`/subscription/status/${accountA._id}`)
       .set("Authorization", `Bearer test-token-${accountB.email}`);
     assert.strictEqual(afterUnsubStatus.body.isSubscribed, false);
     assert.strictEqual(afterUnsubStatus.body.subscriberCount, 0);
 
     // Verify Account B has disappeared from Account A's subscriber list
-    const creatorSubsAfterUnsub = await request(app)
+    const creatorSubsAfterUnsub = await trustedReq(app)
       .get("/subscription/creator/subscribers")
       .set("Authorization", `Bearer test-token-${accountA.email}`);
     assert.strictEqual(creatorSubsAfterUnsub.body.totalSubscribers, 0);
@@ -174,7 +181,7 @@ async function runSubscriptionAndModerationTests() {
     // -------------------------------------------------------------
     console.log("👉 [4/7] TEST 3: REPORT COMMENT WORKFLOW...");
     // 1. Account B posts a comment on Account A's video
-    const postCommentRes = await request(app)
+    const postCommentRes = await trustedReq(app)
       .post("/comment/postcomment")
       .set("Authorization", `Bearer test-token-${accountB.email}`)
       .send({
@@ -187,7 +194,7 @@ async function runSubscriptionAndModerationTests() {
     assert(comment1._id, "Comment must be created");
 
     // 2. Account C reports the comment with exact reason and description
-    const reportRes = await request(app)
+    const reportRes = await trustedReq(app)
       .post(`/comment/${comment1._id}/report`)
       .set("Authorization", `Bearer test-token-${accountC.email}`)
       .send({
@@ -200,7 +207,7 @@ async function runSubscriptionAndModerationTests() {
     assert(reportRes.body.reportId, "Report record created");
 
     // 3. Duplicate report check: Account C cannot report the same comment again
-    const dupReportRes = await request(app)
+    const dupReportRes = await trustedReq(app)
       .post(`/comment/${comment1._id}/report`)
       .set("Authorization", `Bearer test-token-${accountC.email}`)
       .send({
@@ -211,7 +218,7 @@ async function runSubscriptionAndModerationTests() {
     console.log("   ✅ Duplicate reports by same user correctly prevented.");
 
     // 4. Account A (Video Owner) opens Creator Studio -> Reported Comments
-    const creatorReportsRes = await request(app)
+    const creatorReportsRes = await trustedReq(app)
       .get("/comment/creator/reported-comments")
       .set("Authorization", `Bearer test-token-${accountA.email}`);
 
@@ -235,7 +242,7 @@ async function runSubscriptionAndModerationTests() {
     // -------------------------------------------------------------
     console.log("👉 [5/7] TEST 4: DELETE REPORTED COMMENT...");
     // Account A reviews report and deletes comment
-    const deleteActionRes = await request(app)
+    const deleteActionRes = await trustedReq(app)
       .post(`/comment/creator/reports/${reportItem._id}/action`)
       .set("Authorization", `Bearer test-token-${accountA.email}`)
       .send({
@@ -248,7 +255,7 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(deleteActionRes.body.actionTaken, "deleted_comment");
 
     // Verify comment is removed from the public comment section
-    const publicCommentsRes = await request(app).get(`/comment/${videoA._id}`);
+    const publicCommentsRes = await trustedReq(app).get(`/comment/${videoA._id}`);
     const commentsList = Array.isArray(publicCommentsRes.body)
       ? publicCommentsRes.body
       : publicCommentsRes.body.data || [];
@@ -259,7 +266,7 @@ async function runSubscriptionAndModerationTests() {
     );
 
     // Verify report status in Creator Studio is now resolved
-    const updatedReports = await request(app)
+    const updatedReports = await trustedReq(app)
       .get("/comment/creator/reported-comments?status=resolved")
       .set("Authorization", `Bearer test-token-${accountA.email}`);
 
@@ -278,7 +285,7 @@ async function runSubscriptionAndModerationTests() {
     // -------------------------------------------------------------
     console.log("👉 [6/7] TEST 5: DISMISS REPORT...");
     // 1. Account B posts another comment
-    const secondCommentRes = await request(app)
+    const secondCommentRes = await trustedReq(app)
       .post("/comment/postcomment")
       .set("Authorization", `Bearer test-token-${accountB.email}`)
       .send({
@@ -288,7 +295,7 @@ async function runSubscriptionAndModerationTests() {
     const comment2 = secondCommentRes.body.data;
 
     // 2. Account C falsely reports comment2 as spam
-    const falseReport = await request(app)
+    const falseReport = await trustedReq(app)
       .post(`/comment/${comment2._id}/report`)
       .set("Authorization", `Bearer test-token-${accountC.email}`)
       .send({
@@ -298,7 +305,7 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(falseReport.status, 200);
 
     // 3. Account A dismisses the report
-    const dismissRes = await request(app)
+    const dismissRes = await trustedReq(app)
       .post(`/comment/creator/reports/${falseReport.body.reportId}/action`)
       .set("Authorization", `Bearer test-token-${accountA.email}`)
       .send({
@@ -310,7 +317,7 @@ async function runSubscriptionAndModerationTests() {
     assert.strictEqual(dismissRes.body.status, "dismissed");
 
     // 4. Verify comment REMAINS visible in the public comment section
-    const publicCommentsAfterDismiss = await request(app).get(`/comment/${videoA._id}`);
+    const publicCommentsAfterDismiss = await trustedReq(app).get(`/comment/${videoA._id}`);
     const commentsRemainingList = Array.isArray(publicCommentsAfterDismiss.body)
       ? publicCommentsAfterDismiss.body
       : publicCommentsAfterDismiss.body.data || [];
@@ -321,7 +328,7 @@ async function runSubscriptionAndModerationTests() {
     );
 
     // 5. Verify report status is dismissed in Creator Studio
-    const dismissedReports = await request(app)
+    const dismissedReports = await trustedReq(app)
       .get("/comment/creator/reported-comments?status=dismissed")
       .set("Authorization", `Bearer test-token-${accountA.email}`);
     assert.strictEqual(dismissedReports.body.reports.length, 1);
@@ -333,7 +340,7 @@ async function runSubscriptionAndModerationTests() {
     // -------------------------------------------------------------
     console.log("👉 [7/7] TEST 6: AUTHORIZATION & PERMISSION ENFORCEMENT...");
     // 1. Account B cannot access Account A's reported comments
-    const unauthReportsRes = await request(app)
+    const unauthReportsRes = await trustedReq(app)
       .get("/comment/creator/reported-comments")
       .set("Authorization", `Bearer test-token-${accountB.email}`);
     assert.strictEqual(
@@ -343,7 +350,7 @@ async function runSubscriptionAndModerationTests() {
     );
 
     // 2. Account B cannot moderate or delete Account A's reports
-    const unauthorizedAction = await request(app)
+    const unauthorizedAction = await trustedReq(app)
       .post(`/comment/creator/reports/${falseReport.body.reportId}/action`)
       .set("Authorization", `Bearer test-token-${accountB.email}`)
       .send({ action: "delete_comment" });
@@ -355,7 +362,7 @@ async function runSubscriptionAndModerationTests() {
     console.log("   ✅ Cross-creator report moderation blocked with 403 Forbidden.");
 
     // 3. Account C cannot view Account A's subscriber list
-    const accountCSubs = await request(app)
+    const accountCSubs = await trustedReq(app)
       .get("/subscription/creator/subscribers")
       .set("Authorization", `Bearer test-token-${accountC.email}`);
     assert.strictEqual(
@@ -366,7 +373,7 @@ async function runSubscriptionAndModerationTests() {
     console.log("   ✅ Subscriber list strictly scoped to channel owner.");
 
     // 4. Unauthorized user cannot delete comment on video they don't own
-    const unauthorizedDirectDelete = await request(app)
+    const unauthorizedDirectDelete = await trustedReq(app)
       .delete(`/comment/${comment2._id}`)
       .set("Authorization", `Bearer test-token-${accountC.email}`);
     assert.strictEqual(

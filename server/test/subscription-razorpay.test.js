@@ -16,6 +16,9 @@ import Video from "../Modals/video.js";
 import Payment from "../Modals/payment.js";
 import WatchTime from "../Modals/watchTime.js";
 import { PLANS, getEffectivePlan } from "../config/plans.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const trustedReq = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runSubscriptionRazorpayTests() {
   console.log("==================================================");
@@ -66,6 +69,11 @@ async function runSubscriptionRazorpayTests() {
       plan: "free",
     });
 
+    await trustDeviceForUser(freeUser._id);
+    await trustDeviceForUser(silverUser._id);
+    await trustDeviceForUser(goldUser._id);
+    await trustDeviceForUser(otherUser._id);
+
     standardVideo = await Video.create({
       videotitle: "Standard Tech Talk",
       filename: "standard.mp4",
@@ -94,7 +102,7 @@ async function runSubscriptionRazorpayTests() {
     // TEST 1: GET /plans (Public catalog)
     // -------------------------------------------------------------
     console.log("👉 [2/14] Testing Public Plans Catalog (GET /plans)...");
-    const plansRes = await request(app).get("/plans");
+    const plansRes = await trustedReq(app).get("/plans");
     assert.strictEqual(plansRes.status, 200);
     assert(Array.isArray(plansRes.body.plans), "Expected plans array");
     assert.strictEqual(plansRes.body.plans.length, 4);
@@ -110,20 +118,20 @@ async function runSubscriptionRazorpayTests() {
     // TEST 2: Unauthenticated endpoints return 401
     // -------------------------------------------------------------
     console.log("👉 [3/14] Testing Unauthenticated Rejection (401)...");
-    const unauthSub = await request(app).get("/subscription/me");
+    const unauthSub = await trustedReq(app).get("/subscription/me");
     assert.strictEqual(unauthSub.status, 401);
 
-    const unauthOrder = await request(app)
+    const unauthOrder = await trustedReq(app)
       .post("/payment/create-order")
       .send({ planId: "bronze" });
     assert.strictEqual(unauthOrder.status, 401);
 
-    const unauthVerify = await request(app)
+    const unauthVerify = await trustedReq(app)
       .post("/payment/verify")
       .send({ razorpay_order_id: "order_123" });
     assert.strictEqual(unauthVerify.status, 401);
 
-    const unauthHist = await request(app).get("/payment/history");
+    const unauthHist = await trustedReq(app).get("/payment/history");
     assert.strictEqual(unauthHist.status, 401);
     console.log("   ✅ Unauthenticated requests properly return 401.\n");
 
@@ -132,7 +140,7 @@ async function runSubscriptionRazorpayTests() {
     // -------------------------------------------------------------
     console.log("👉 [4/14] Testing Server-Side Price & Currency Enforcement...");
     // Try to pass an overridden price (client tampering attempt)
-    const bronzeOrderRes = await request(app)
+    const bronzeOrderRes = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({ planId: "bronze", amount: 100, currency: "USD" }); // Attempt tamper
@@ -155,13 +163,13 @@ async function runSubscriptionRazorpayTests() {
     // TEST 4: Invalid plan rejected (400)
     // -------------------------------------------------------------
     console.log("👉 [5/14] Testing Invalid / Non-Existent Plan (400)...");
-    const badPlanRes = await request(app)
+    const badPlanRes = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({ planId: "super_diamond_unsupported" });
     assert.strictEqual(badPlanRes.status, 400);
 
-    const freeOrderRes = await request(app)
+    const freeOrderRes = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({ planId: "free" });
@@ -172,7 +180,7 @@ async function runSubscriptionRazorpayTests() {
     // TEST 5: Active higher rank plan blocks lower plan upgrade (400)
     // -------------------------------------------------------------
     console.log("👉 [6/14] Testing Active Higher Rank Block...");
-    const downgradeAttempt = await request(app)
+    const downgradeAttempt = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${goldUser.email}`)
       .send({ planId: "bronze" });
@@ -184,7 +192,7 @@ async function runSubscriptionRazorpayTests() {
     // TEST 6: Payment verification with INVALID signature rejected (400)
     // -------------------------------------------------------------
     console.log("👉 [7/14] Testing Invalid Signature Rejection (400)...");
-    const fakeSigRes = await request(app)
+    const fakeSigRes = await trustedReq(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({
@@ -206,13 +214,13 @@ async function runSubscriptionRazorpayTests() {
     // -------------------------------------------------------------
     console.log("👉 [8/14] Testing Cross-User Verification Rejection...");
     // Create new order for freeUser
-    const orderForUserA = await request(app)
+    const orderForUserA = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({ planId: "bronze" });
 
     // User B attempts to verify User A's order
-    const crossVerifyRes = await request(app)
+    const crossVerifyRes = await trustedReq(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${otherUser.email}`)
       .send({
@@ -235,7 +243,7 @@ async function runSubscriptionRazorpayTests() {
       .update(`${orderId}|${paymentId}`)
       .digest("hex");
 
-    const verifySuccessRes = await request(app)
+    const verifySuccessRes = await trustedReq(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({
@@ -267,7 +275,7 @@ async function runSubscriptionRazorpayTests() {
     console.log("👉 [10/14] Testing Payment Fulfill Idempotency...");
     const expiryBeforeSecondVerify = upgradedUser.planExpiresAt.getTime();
 
-    const secondVerifyRes = await request(app)
+    const secondVerifyRes = await trustedReq(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({
@@ -294,7 +302,7 @@ async function runSubscriptionRazorpayTests() {
     // silverUser currently expires in 15 days
     const currentSilverExpiry = silverUser.planExpiresAt.getTime();
 
-    const silverRenewalOrder = await request(app)
+    const silverRenewalOrder = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${silverUser.email}`)
       .send({ planId: "silver" });
@@ -308,7 +316,7 @@ async function runSubscriptionRazorpayTests() {
       .update(`${silverRenewalOrder.body.orderId}|${renewalPayId}`)
       .digest("hex");
 
-    const renewalVerify = await request(app)
+    const renewalVerify = await trustedReq(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${silverUser.email}`)
       .send({
@@ -332,7 +340,7 @@ async function runSubscriptionRazorpayTests() {
     // -------------------------------------------------------------
     console.log("👉 [12/14] Testing Razorpay Webhook Raw Buffer HMAC Signature...");
     // Create new order for otherUser (Gold upgrade)
-    const goldOrder = await request(app)
+    const goldOrder = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${otherUser.email}`)
       .send({ planId: "gold" });
@@ -360,7 +368,7 @@ async function runSubscriptionRazorpayTests() {
       .digest("hex");
 
     // 11a: Bad webhook signature fails
-    const badWebhookRes = await request(app)
+    const badWebhookRes = await trustedReq(app)
       .post("/payment/webhook")
       .set("Content-Type", "application/json")
       .set("x-razorpay-signature", "invalid_webhook_signature")
@@ -368,7 +376,7 @@ async function runSubscriptionRazorpayTests() {
     assert.strictEqual(badWebhookRes.status, 400);
 
     // 11b: Valid webhook signature succeeds and fulfills
-    const validWebhookRes = await request(app)
+    const validWebhookRes = await trustedReq(app)
       .post("/payment/webhook")
       .set("Content-Type", "application/json")
       .set("x-razorpay-signature", validWebhookSig)
@@ -387,13 +395,13 @@ async function runSubscriptionRazorpayTests() {
     assert(userAPayment, "Expected paid payment record");
 
     // Non-owner attempts to download User A's invoice -> Must return 403
-    const forbiddenPdf = await request(app)
+    const forbiddenPdf = await trustedReq(app)
       .get(`/payment/invoice/${userAPayment._id}`)
       .set("Authorization", `Bearer test-token-${silverUser.email}`);
     assert.strictEqual(forbiddenPdf.status, 403, "Non-owner should receive 403 Forbidden");
 
     // Owner downloads invoice -> Must return 200 and application/pdf
-    const ownerPdf = await request(app)
+    const ownerPdf = await trustedReq(app)
       .get(`/payment/invoice/${userAPayment._id}`)
       .set("Authorization", `Bearer test-token-${freeUser.email}`);
     assert.strictEqual(ownerPdf.status, 200);
@@ -411,9 +419,10 @@ async function runSubscriptionRazorpayTests() {
       name: "Fresh Free Watcher",
       plan: "free",
     });
+    await trustDeviceForUser(freshFreeUser._id);
 
     // Standard video: free user can watch with no limits
-    const stdHeartbeat = await request(app)
+    const stdHeartbeat = await trustedReq(app)
       .post(`/video/${standardVideo._id}/watch-heartbeat`)
       .set("Authorization", `Bearer test-token-${freshFreeUser.email}`)
       .send({ seconds: 10 });
@@ -431,7 +440,7 @@ async function runSubscriptionRazorpayTests() {
     });
 
     // Send 10s heartbeat -> total watched becomes 305s > 300s limit -> allowed: false
-    const limitHeartbeat = await request(app)
+    const limitHeartbeat = await trustedReq(app)
       .post(`/video/${premiumVideo._id}/watch-heartbeat`)
       .set("Authorization", `Bearer test-token-${freshFreeUser.email}`)
       .send({ seconds: 10 });
@@ -441,7 +450,7 @@ async function runSubscriptionRazorpayTests() {
     assert.strictEqual(limitHeartbeat.body.limitSeconds, 300);
 
     // Gold user watches same premium video -> unlimited (allowed: true, limitSeconds: null)
-    const goldHeartbeat = await request(app)
+    const goldHeartbeat = await trustedReq(app)
       .post(`/video/${premiumVideo._id}/watch-heartbeat`)
       .set("Authorization", `Bearer test-token-${goldUser.email}`)
       .send({ seconds: 30 });

@@ -24,6 +24,9 @@ import Video from "../Modals/video.js";
 import Download from "../Modals/download.js";
 import DownloadQuota from "../Modals/downloadQuota.js";
 import { DOWNLOAD_LIMITS, getEffectivePlan } from "../config/plans.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const trustedReq = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runDownloadTests() {
   console.log("==================================================");
@@ -75,13 +78,13 @@ async function runDownloadTests() {
     // TEST 1: UNAUTHENTICATED ENDPOINTS RETURN 401
     // -------------------------------------------------------------
     console.log("👉 [2/8] Testing Unauthenticated Rejection (401)...");
-    const unauthStatus = await request(app).get("/download/status");
+    const unauthStatus = await trustedReq(app).get("/download/status");
     assert.strictEqual(unauthStatus.status, 401, "GET /download/status without auth must return 401");
 
-    const unauthDownload = await request(app).post(`/download/${testVideo._id}`);
+    const unauthDownload = await trustedReq(app).post(`/download/${testVideo._id}`);
     assert.strictEqual(unauthDownload.status, 401, "POST /download/:videoId without auth must return 401");
 
-    const unauthMy = await request(app).get("/download/my");
+    const unauthMy = await trustedReq(app).get("/download/my");
     assert.strictEqual(unauthMy.status, 401, "GET /download/my without auth must return 401");
     console.log("   ✅ Unauthenticated requests properly rejected with 401.\n");
 
@@ -95,9 +98,10 @@ async function runDownloadTests() {
       plan: "free",
       planExpiresAt: null,
     });
+    await trustDeviceForUser(freeUser._id);
 
     // Check status before download
-    const statusBefore = await request(app)
+    const statusBefore = await trustedReq(app)
       .get("/download/status")
       .set("Authorization", `Bearer test-token-${freeUser.email}`);
     assert.strictEqual(statusBefore.status, 200);
@@ -108,7 +112,7 @@ async function runDownloadTests() {
     assert(statusBefore.body.resetsAt, "Expected resetsAt timestamp");
 
     // 1st Download request -> Must succeed (200)
-    const firstReq = await request(app)
+    const firstReq = await trustedReq(app)
       .post(`/download/${testVideo._id}`)
       .set("Authorization", `Bearer test-token-${freeUser.email}`);
 
@@ -130,7 +134,7 @@ async function runDownloadTests() {
     console.log("   ✅ Free user 1st download succeeded with token and database records.");
 
     // 2nd Download request on same UTC day -> Must fail with 429 (Daily limit reached)
-    const secondReq = await request(app)
+    const secondReq = await trustedReq(app)
       .post(`/download/${testVideo._id}`)
       .set("Authorization", `Bearer test-token-${freeUser.email}`);
 
@@ -159,8 +163,9 @@ async function runDownloadTests() {
       plan: "bronze",
       planExpiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), // active 30 days
     });
+    await trustDeviceForUser(bronzeUser._id);
 
-    const bronzeStatus = await request(app)
+    const bronzeStatus = await trustedReq(app)
       .get("/download/status")
       .set("Authorization", `Bearer test-token-${bronzeUser.email}`);
     assert.strictEqual(bronzeStatus.body.plan, "bronze");
@@ -169,7 +174,7 @@ async function runDownloadTests() {
 
     // Perform 5 successful downloads
     for (let i = 1; i <= 5; i++) {
-      const res = await request(app)
+      const res = await trustedReq(app)
         .post(`/download/${testVideo._id}`)
         .set("Authorization", `Bearer test-token-${bronzeUser.email}`);
       assert.strictEqual(res.status, 200, `Bronze download #${i} should succeed with 200`);
@@ -179,7 +184,7 @@ async function runDownloadTests() {
     console.log("   ✅ Bronze user completed 5 downloads successfully.");
 
     // 6th download must be blocked with 429
-    const bronze6th = await request(app)
+    const bronze6th = await trustedReq(app)
       .post(`/download/${testVideo._id}`)
       .set("Authorization", `Bearer test-token-${bronzeUser.email}`);
     assert.strictEqual(bronze6th.status, 429, "6th download for bronze user must return 429");
@@ -196,8 +201,9 @@ async function runDownloadTests() {
       plan: "gold",
       planExpiresAt: new Date(Date.now() - 24 * 60 * 60 * 1000), // expired yesterday!
     });
+    await trustDeviceForUser(expiredUser._id);
 
-    const expiredStatus = await request(app)
+    const expiredStatus = await trustedReq(app)
       .get("/download/status")
       .set("Authorization", `Bearer test-token-${expiredUser.email}`);
 
@@ -205,13 +211,13 @@ async function runDownloadTests() {
     assert.strictEqual(expiredStatus.body.dailyLimit, 1, "Daily limit must be free limit (1)");
 
     // 1st download succeeds
-    const expired1st = await request(app)
+    const expired1st = await trustedReq(app)
       .post(`/download/${testVideo._id}`)
       .set("Authorization", `Bearer test-token-${expiredUser.email}`);
     assert.strictEqual(expired1st.status, 200);
 
     // 2nd download blocked
-    const expired2nd = await request(app)
+    const expired2nd = await trustedReq(app)
       .post(`/download/${testVideo._id}`)
       .set("Authorization", `Bearer test-token-${expiredUser.email}`);
     assert.strictEqual(expired2nd.status, 429);
@@ -227,10 +233,11 @@ async function runDownloadTests() {
       plan: "free",
       planExpiresAt: null,
     });
+    await trustDeviceForUser(concurrentUser._id);
 
     // Fire 6 simultaneous download requests
     const promises = Array.from({ length: 6 }).map(() =>
-      request(app)
+      trustedReq(app)
         .post(`/download/${testVideo._id}`)
         .set("Authorization", `Bearer test-token-${concurrentUser.email}`)
     );
@@ -253,7 +260,7 @@ async function runDownloadTests() {
     console.log("👉 [7/8] Testing Download Token File Streaming & SHA256 Integrity...");
     // 6a: Valid token streaming and sha256 byte-for-byte comparison
     const validToken = firstReq.body.token;
-    const streamRes = await request(app).get(`/download/file/${validToken}`);
+    const streamRes = await trustedReq(app).get(`/download/file/${validToken}`);
     assert.strictEqual(streamRes.status, 200);
     assert(
       streamRes.headers["content-disposition"].includes("attachment; filename="),
@@ -277,7 +284,7 @@ async function runDownloadTests() {
     console.log(`   ✅ SHA256 byte-for-byte verified: ${downloadedSha256}`);
 
     // 6b: Tampered token returns 400
-    const tamperedRes = await request(app).get("/download/file/invalid-tampered-token-12345");
+    const tamperedRes = await trustedReq(app).get("/download/file/invalid-tampered-token-12345");
     assert.strictEqual(tamperedRes.status, 400, "Tampered token must return 400");
 
     // 6c: Expired token returns 410
@@ -290,7 +297,7 @@ async function runDownloadTests() {
       process.env.DOWNLOAD_TOKEN_SECRET,
       { expiresIn: "-10s" } // already expired
     );
-    const expiredStreamRes = await request(app).get(`/download/file/${expiredToken}`);
+    const expiredStreamRes = await trustedReq(app).get(`/download/file/${expiredToken}`);
     assert.strictEqual(expiredStreamRes.status, 410, "Expired token must return 410");
 
     // 6d: Missing video file returns 404
@@ -312,7 +319,7 @@ async function runDownloadTests() {
       process.env.DOWNLOAD_TOKEN_SECRET,
       { expiresIn: "60s" }
     );
-    const ghostStreamRes = await request(app).get(`/download/file/${ghostToken}`);
+    const ghostStreamRes = await trustedReq(app).get(`/download/file/${ghostToken}`);
     assert.strictEqual(ghostStreamRes.status, 404, "Missing file on disk must return 404");
 
     // 6e: Invalid/corrupt file (e.g. plain text) returns 422
@@ -336,7 +343,7 @@ async function runDownloadTests() {
       process.env.DOWNLOAD_TOKEN_SECRET,
       { expiresIn: "60s" }
     );
-    const corruptStreamRes = await request(app).get(`/download/file/${corruptToken}`);
+    const corruptStreamRes = await trustedReq(app).get(`/download/file/${corruptToken}`);
     assert.strictEqual(corruptStreamRes.status, 422, "Corrupted/invalid file signature must return 422");
     console.log("   ✅ Security verified: Expired (410), Missing (404), Corrupted (422), Tampered (400) properly handled.\n");
 
@@ -344,7 +351,7 @@ async function runDownloadTests() {
     // TEST 7: USER DOWNLOAD HISTORY (/download/my) & PLAN SWITCHING
     // -------------------------------------------------------------
     console.log("👉 [8/8] Testing Download History (/download/my) and Dev Plan Switching...");
-    const myHistory = await request(app)
+    const myHistory = await trustedReq(app)
       .get("/download/my")
       .set("Authorization", `Bearer test-token-${freeUser.email}`);
 
@@ -356,7 +363,7 @@ async function runDownloadTests() {
     console.log("   ✅ /download/my accurately lists user's download records.");
 
     // Test dev plan update endpoint
-    const planUpdateRes = await request(app)
+    const planUpdateRes = await trustedReq(app)
       .patch("/download/plan")
       .set("Authorization", `Bearer test-token-${freeUser.email}`)
       .send({ plan: "gold" });

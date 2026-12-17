@@ -16,6 +16,7 @@ import {
   verifyOTPChallenge,
 } from "../services/otpService.js";
 import { getThemeStateForUser } from "../services/themeService.js";
+import { isBrevoConfigured } from "../services/mailer.js";
 
 /**
  * Sets cross-site compatible HTTP-only device cookie without using it for authentication.
@@ -89,8 +90,14 @@ export const checkLoginSecurity = async (req, res) => {
 
     // New device / new location detected -> Issue OTP challenge
     const preferredMethod = req.body?.deliveryMethod || "email";
+    const verifiedRecipientEmail = (req.firebaseUser?.email || req.user.email || "")
+      .trim()
+      .toLowerCase();
+
     const otpResult = await createAndSendOTPChallenge({
       user: req.user,
+      recipientEmail: verifiedRecipientEmail,
+      reuseRecentChallenge: true,
       deviceMetadata: {
         ...assessment.deviceMetadata,
         deviceId: assessment.deviceId,
@@ -111,10 +118,41 @@ export const checkLoginSecurity = async (req, res) => {
       state: assessment.deviceMetadata.state,
       country: assessment.deviceMetadata.country,
       status: "otp_required",
-      reason: assessment.reason,
+      reason: otpResult.deliveryFailed
+        ? `${assessment.reason} (OTP email delivery failed)`
+        : assessment.reason,
     });
 
     const isTestMode = process.env.NODE_ENV === "test";
+    const shouldEnforceStrictDelivery =
+      !isTestMode ||
+      isBrevoConfigured() ||
+      otpResult.deliveryStatus === "invalid_recipient";
+
+    if (otpResult.deliveryFailed && shouldEnforceStrictDelivery) {
+      return res
+        .status(otpResult.deliveryStatus === "invalid_recipient" ? 400 : 503)
+        .json({
+          status: "otp_delivery_failed",
+          success: false,
+          requiresOtp: true,
+          reason: assessment.reason,
+          ...(otpResult.challengeId ? { challengeId: otpResult.challengeId } : {}),
+          deliveryMethod: otpResult.deliveryMethod,
+          maskedDestination: otpResult.maskedDestination,
+          expiresAt: otpResult.expiresAt,
+          cooldownSeconds: 0,
+          emailSent: false,
+          deliveryFailed: true,
+          deliveryStatus: otpResult.deliveryStatus || "failed",
+          errorCode: otpResult.errorCode || "EMAIL_DELIVERY_FAILED",
+          deviceId: assessment.deviceId,
+          deviceMetadata: assessment.deviceMetadata,
+          message:
+            otpResult.publicError ||
+            "Unable to send the OTP right now. Please try again later.",
+        });
+    }
 
     return res.status(200).json({
       status: "otp_required",
@@ -134,6 +172,7 @@ export const checkLoginSecurity = async (req, res) => {
       cooldownSeconds: otpResult.cooldownSeconds,
       emailSent: Boolean(otpResult.emailSent),
       deliveryFailed: Boolean(otpResult.deliveryFailed),
+      deliveryStatus: otpResult.deliveryStatus || (otpResult.emailSent ? "sent" : "failed"),
       deviceId: assessment.deviceId,
       deviceMetadata: assessment.deviceMetadata,
       ...(isTestMode && otpResult._testOtp ? { _testOtp: otpResult._testOtp } : {}),
@@ -165,11 +204,21 @@ export const sendOtp = async (req, res) => {
       targetUser = challenge.user;
     }
 
-    const resendResult = await resendOTP(challengeId, targetUser);
+    const verifiedRecipientEmail = req.firebaseUser?.email
+      ? String(req.firebaseUser.email).trim().toLowerCase()
+      : undefined;
+    const resendResult = await resendOTP(challengeId, targetUser, {
+      recipientEmail: verifiedRecipientEmail,
+    });
     if (!resendResult.success) {
       if (resendResult.deliveryFailed) {
         return res.status(503).json({
-          message: "Unable to send the OTP right now. Please try again later.",
+          success: false,
+          emailSent: false,
+          deliveryFailed: true,
+          deliveryStatus: resendResult.deliveryStatus || "failed",
+          errorCode: resendResult.errorCode || "EMAIL_DELIVERY_FAILED",
+          message: resendResult.error || "Unable to send the OTP right now. Please try again later.",
         });
       }
       return res.status(resendResult.cooldownActive ? 429 : 400).json({

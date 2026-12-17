@@ -85,15 +85,50 @@ export const UserProvider = ({ children }) => {
     });
 
     // 2. Perform Adaptive Login Security Check (Device & Location)
-    const secCheck = await axiosInstance.post(
-      "/auth/login-security/check",
-      {},
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+    let secCheck;
+    try {
+      secCheck = await axiosInstance.post(
+        "/auth/login-security/check",
+        {},
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+    } catch (secError) {
+      const errData = secError?.response?.data;
+      if (errData?.deliveryFailed || errData?.status === "otp_delivery_failed") {
+        const failureMsg =
+          errData?.message || "Unable to send the OTP right now. Please try again later.";
+        if (typeof window !== "undefined") {
+          if (errData.deviceId) {
+            localStorage.setItem("yourtube_device_id", errData.deviceId);
+          }
+          localStorage.removeItem("user");
+          toast.error(failureMsg);
+          if (errData.challengeId) {
+            sessionStorage.setItem(
+              "otp_challenge",
+              JSON.stringify({
+                ...errData,
+                deliveryError: failureMsg,
+                token,
+                user: response.data?.result,
+              })
+            );
+            window.location.href = "/verify-login";
+          }
+        }
+        lastSyncedAuthRef.current = {
+          uid: firebaseuser.uid || firebaseuser.email || "authenticated",
+          timestamp: Date.now(),
+        };
+        setUser(null);
+        return { status: "otp_delivery_failed", error: failureMsg };
       }
-    );
+      throw secError;
+    }
 
     if (typeof window !== "undefined" && secCheck.data?.deviceId) {
       localStorage.setItem("yourtube_device_id", secCheck.data.deviceId);
@@ -106,6 +141,12 @@ export const UserProvider = ({ children }) => {
 
     if (secCheck.data?.status === "otp_required") {
       if (typeof window !== "undefined") {
+        localStorage.removeItem("user");
+        if (secCheck.data?.emailSent === false || secCheck.data?.deliveryFailed) {
+          toast.error(
+            secCheck.data?.message || "Unable to send the OTP right now. Please try again later."
+          );
+        }
         sessionStorage.setItem(
           "otp_challenge",
           JSON.stringify({
@@ -116,6 +157,7 @@ export const UserProvider = ({ children }) => {
         );
         window.location.href = "/verify-login";
       }
+      setUser(null);
       return { status: "otp_required" };
     }
 

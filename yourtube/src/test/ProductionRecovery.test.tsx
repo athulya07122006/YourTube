@@ -196,6 +196,136 @@ describe("Production Recovery Regression Tests", () => {
     expect(screen.getByRole("button", { name: /Resend Code/i })).toBeEnabled();
   });
 
+  it("handles 503 otp_delivery_failed cleanly during Google sign-in without false trusted session", async () => {
+    localStorage.setItem("user", JSON.stringify({ _id: "stale", email: "stale@example.com" }));
+
+    const postSpy = vi.spyOn(axiosInstance, "post").mockImplementation(async (url: string) => {
+      if (url === "/user/login") {
+        return { data: { result: { _id: "u2", email: "signer@example.com", name: "Signer" } } };
+      }
+      if (url === "/auth/login-security/check") {
+        const err: any = new Error("Service Unavailable");
+        err.response = {
+          status: 503,
+          data: {
+            status: "otp_delivery_failed",
+            success: false,
+            requiresOtp: true,
+            deliveryFailed: true,
+            emailSent: false,
+            challengeId: "chal-503-retry",
+            deviceId: "dev-503-001",
+            maskedDestination: "s***@example.com",
+            message: "Unable to send the OTP right now. Please try again later.",
+          },
+        };
+        throw err;
+      }
+      return { data: {} };
+    });
+
+    const fakeFirebaseUser = {
+      uid: "firebase-uid-503",
+      email: "signer@example.com",
+      displayName: "Signer",
+      photoURL: "https://example.com/avatar.png",
+      getIdToken: vi.fn().mockResolvedValue("fake-id-token-503"),
+    };
+
+    mockSignInWithPopup.mockResolvedValue({ user: fakeFirebaseUser });
+
+    function SignInHarness() {
+      const { handlegooglesignin, user } = useUser();
+      return (
+        <div>
+          <button onClick={handlegooglesignin}>Sign In</button>
+          <span data-testid="signed-user-503">{user?.email || "none"}</span>
+        </div>
+      );
+    }
+
+    render(
+      <UserProvider>
+        <SignInHarness />
+      </UserProvider>
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+    });
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        "Unable to send the OTP right now. Please try again later."
+      );
+    });
+
+    expect(screen.getByTestId("signed-user-503")).toHaveTextContent("none");
+    expect(localStorage.getItem("user")).toBeNull();
+    expect(localStorage.getItem("yourtube_device_id")).toBe("dev-503-001");
+
+    const storedChallenge = JSON.parse(sessionStorage.getItem("otp_challenge") || "{}");
+    expect(storedChallenge.challengeId).toBe("chal-503-retry");
+    expect(storedChallenge.deliveryFailed).toBe(true);
+    expect(storedChallenge.emailSent).toBe(false);
+
+    postSpy.mockRestore();
+  });
+
+  it("allows immediate resend recovery on verify-login and updates destination cleanly", async () => {
+    sessionStorage.setItem(
+      "otp_challenge",
+      JSON.stringify({
+        challengeId: "chal-retry-1",
+        deliveryMethod: "email",
+        maskedDestination: "u***@example.com",
+        expiresAt: new Date(Date.now() + 300000).toISOString(),
+        cooldownSeconds: 0,
+        emailSent: false,
+        deliveryFailed: true,
+        deliveryError: "Unable to send the OTP right now. Please try again later.",
+      })
+    );
+
+    const postSpy = vi.spyOn(axiosInstance, "post").mockImplementation(async (url: string) => {
+      if (url === "/auth/otp/send") {
+        return {
+          data: {
+            success: true,
+            emailSent: true,
+            maskedDestination: "v***@gmail.com",
+            expiresAt: new Date(Date.now() + 300000).toISOString(),
+          },
+        };
+      }
+      return { data: {} };
+    });
+
+    render(
+      <UserProvider>
+        <VerifyLoginPage />
+      </UserProvider>
+    );
+
+    const resendBtn = await screen.findByRole("button", { name: /Resend Code/i });
+    expect(resendBtn).toBeEnabled();
+
+    await act(async () => {
+      fireEvent.click(resendBtn);
+    });
+
+    await waitFor(() => {
+      expect(toast.success).toHaveBeenCalledWith("New verification code sent to v***@gmail.com");
+      expect(screen.getByText(/v\*\*\*@gmail\.com/i)).toBeInTheDocument();
+    });
+
+    expect(
+      screen.queryByText(/Unable to send the OTP right now\. Please try again later\./i)
+    ).not.toBeInTheDocument();
+
+    postSpy.mockRestore();
+  });
+
   it("skips broken ad video cleanly when ad video emits error event", async () => {
     const getSpy = vi.spyOn(axiosInstance, "get").mockResolvedValue({
       data: {

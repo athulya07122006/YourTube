@@ -39,6 +39,9 @@ import TrustedDevice from "../Modals/TrustedDevice.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
 import { hashOtp } from "../services/otpService.js";
 import { hashDeviceId } from "../services/securityService.js";
+import { TEST_DEVICE_ID, trustDeviceForUser, requestWithDevice } from "./fixtures/trustedDeviceFixture.js";
+
+const trustedReq = (a) => requestWithDevice(a, TEST_DEVICE_ID);
 
 async function runAdversarialVerificationSuite() {
   console.log("====================================================================");
@@ -104,6 +107,9 @@ async function runAdversarialVerificationSuite() {
       role: "user",
     });
 
+    await trustDeviceForUser(userA._id);
+    await trustDeviceForUser(userB._id);
+
     // Create standard video and premium video uploaded by User A
     standardVideo = await Video.create({
       videotitle: "Standard Introduction to Cybersecurity",
@@ -147,7 +153,7 @@ async function runAdversarialVerificationSuite() {
     );
 
     // 1b. Tampered plan in request body ({ plan: "gold" }) from Free user
-    const fakePlanReq = await request(app)
+    const fakePlanReq = await trustedReq(app)
       .post(`/download/${standardVideo._id}`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ plan: "gold", dailyLimit: 25 }); // Attacker claims gold plan in body
@@ -156,7 +162,7 @@ async function runAdversarialVerificationSuite() {
     assert.strictEqual(fakePlanReq.body.dailyLimit, 1, "Daily limit must be 1, not client-claimed 25");
 
     // 1c. Quota exhaustion: second download on same day must be rejected with 429
-    const exhaustedReq = await request(app)
+    const exhaustedReq = await trustedReq(app)
       .post(`/download/${standardVideo._id}`)
       .set("Authorization", `Bearer test-token-${userB.email}`);
     assert.strictEqual(exhaustedReq.status, 429, "Second download must return 429 Too Many Requests");
@@ -170,25 +176,25 @@ async function runAdversarialVerificationSuite() {
     console.log("👉 [2/10] ATTACK VECTOR 2: Access Premium Videos via Free Account...");
 
     // 2a. Free user attempts to download premium video
-    const freeDownloadPremium = await request(app)
+    const freeDownloadPremium = await trustedReq(app)
       .post(`/download/${premiumVideo._id}`)
       .set("Authorization", `Bearer test-token-${userB.email}`);
     assert.strictEqual(freeDownloadPremium.status, 403, "Free user must be rejected with 403 downloading premium video");
     assert.strictEqual(freeDownloadPremium.body.upgradeRequired, true);
 
     // 2b. Free user attempts watch heartbeat exceeding 300 seconds limit
-    const heartbeatRes = await request(app)
+    const heartbeatRes = await trustedReq(app)
       .post(`/video/${premiumVideo._id}/watch-heartbeat`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ seconds: 30, watchedSeconds: 300 }); // Free limit is 300s (5m)
     // Send multiple heartbeats to push beyond limit
     for (let i = 0; i < 11; i++) {
-      await request(app)
+      await trustedReq(app)
         .post(`/video/${premiumVideo._id}/watch-heartbeat`)
         .set("Authorization", `Bearer test-token-${userB.email}`)
         .send({ seconds: 30 });
     }
-    const finalHeartbeat = await request(app)
+    const finalHeartbeat = await trustedReq(app)
       .post(`/video/${premiumVideo._id}/watch-heartbeat`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ seconds: 30 });
@@ -202,7 +208,7 @@ async function runAdversarialVerificationSuite() {
     console.log("👉 [3/10] ATTACK VECTOR 3: Reuse Single-Use Download Tokens...");
 
     // Authorized Gold user downloads video
-    const goldDownloadReq = await request(app)
+    const goldDownloadReq = await trustedReq(app)
       .post(`/download/${standardVideo._id}`)
       .set("Authorization", `Bearer test-token-${userA.email}`);
     assert.strictEqual(goldDownloadReq.status, 200);
@@ -239,7 +245,7 @@ async function runAdversarialVerificationSuite() {
     console.log("👉 [4/10] ATTACK VECTOR 4: Payment Fulfillment with Invalid Signatures...");
 
     // Create payment order for User B
-    const orderRes = await request(app)
+    const orderRes = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ plan: "silver" });
@@ -247,7 +253,7 @@ async function runAdversarialVerificationSuite() {
     const orderId = orderRes.body.orderId;
 
     // 4a. Client submits forged signature to /payment/verify
-    const fakeSigVerify = await request(app)
+    const fakeSigVerify = await trustedReq(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({
@@ -394,7 +400,7 @@ async function runAdversarialVerificationSuite() {
     console.log("👉 [7/10] ATTACK VECTOR 7: Unauthorized Watch Party Socket Events...");
 
     // Create party hosted by User A
-    const partyRes = await request(app)
+    const partyRes = await trustedReq(app)
       .post("/watch-party/create")
       .set("Authorization", `Bearer test-token-${userA.email}`)
       .send({ videoId: standardVideo._id, title: "Alice's Private Watch Party" });
@@ -403,7 +409,7 @@ async function runAdversarialVerificationSuite() {
 
     // Connect User B (non-host participant) via Socket.IO
     const socketB = ClientIO(`http://127.0.0.1:${serverPort}`, {
-      auth: { token: `test-token-${userB.email}` },
+      auth: { token: `test-token-${userB.email}`, deviceId: TEST_DEVICE_ID },
       transports: ["websocket"],
       forceNew: true,
     });
@@ -444,7 +450,7 @@ async function runAdversarialVerificationSuite() {
     console.log("👉 [8/10] ATTACK VECTOR 8: Manipulate Comment Reports and Reactions...");
 
     // Post comment by User A
-    const postCommentRes = await request(app)
+    const postCommentRes = await trustedReq(app)
       .post("/comment/postcomment")
       .set("Authorization", `Bearer test-token-${userA.email}`)
       .send({
@@ -455,14 +461,14 @@ async function runAdversarialVerificationSuite() {
     const commentId = postCommentRes.body.data._id;
 
     // 8a. User B reports comment
-    const report1 = await request(app)
+    const report1 = await trustedReq(app)
       .post(`/comment/${commentId}/report`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ reason: "spam_misleading", details: "Initial report" });
     assert.strictEqual(report1.status, 200);
 
     // 8b. User B attempts duplicate report on same comment -> Must fail (400)
-    const report2 = await request(app)
+    const report2 = await trustedReq(app)
       .post(`/comment/${commentId}/report`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ reason: "harassment_bullying", details: "Duplicate spam attempt" });
@@ -470,14 +476,14 @@ async function runAdversarialVerificationSuite() {
     assert(report2.body.message.includes("already reported"));
 
     // 8c. User B likes comment, then toggles off
-    const like1 = await request(app)
+    const like1 = await trustedReq(app)
       .post(`/comment/${commentId}/react`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ reactionType: "like" });
     assert.strictEqual(like1.status, 200);
     assert.strictEqual(like1.body.likesCount, 1);
 
-    const toggleOff = await request(app)
+    const toggleOff = await trustedReq(app)
       .post(`/comment/${commentId}/react`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ reactionType: "like" });
@@ -492,7 +498,7 @@ async function runAdversarialVerificationSuite() {
     console.log("👉 [9/10] ATTACK VECTOR 9: Duplicate Payment & Webhook Processing...");
 
     // Create payment order for User B
-    const duplicateOrderRes = await request(app)
+    const duplicateOrderRes = await trustedReq(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ plan: "bronze" });
@@ -593,13 +599,13 @@ async function runAdversarialVerificationSuite() {
       razorpayPaymentId: "pay_usera_secret_123",
     });
 
-    const crossInvoiceRes = await request(app)
+    const crossInvoiceRes = await trustedReq(app)
       .get(`/payment/invoice/${userAPayment._id}`)
       .set("Authorization", `Bearer test-token-${userB.email}`);
     assert.strictEqual(crossInvoiceRes.status, 403, "User B must be rejected with 403 trying to access User A's invoice");
 
     // 10b. User B attempts to access User A's Creator Studio reported comments
-    const crossReportsRes = await request(app)
+    const crossReportsRes = await trustedReq(app)
       .get("/comment/creator/reported-comments")
       .set("Authorization", `Bearer test-token-${userB.email}`);
     assert.strictEqual(crossReportsRes.status, 200);
@@ -609,7 +615,7 @@ async function runAdversarialVerificationSuite() {
     // 10c. User B attempts to perform moderation action on User A's reported comment
     const reportOnUserAVideo = await CommentReport.findOne({ commentId });
     assert(reportOnUserAVideo, "Report must exist");
-    const unauthorizedAction = await request(app)
+    const unauthorizedAction = await trustedReq(app)
       .post(`/comment/creator/reports/${reportOnUserAVideo._id}/action`)
       .set("Authorization", `Bearer test-token-${userB.email}`)
       .send({ action: "delete_comment" });
@@ -617,18 +623,18 @@ async function runAdversarialVerificationSuite() {
 
     // 10d. User B attempts to access User A's private subscribers list
     // Account B subscribes to Account A
-    await request(app)
+    await trustedReq(app)
       .post(`/subscription/${userA._id}`)
       .set("Authorization", `Bearer test-token-${userB.email}`);
 
     // User B checks /subscription/creator/subscribers -> Should see 0 subscribers for themselves
-    const userBSubscribers = await request(app)
+    const userBSubscribers = await trustedReq(app)
       .get("/subscription/creator/subscribers")
       .set("Authorization", `Bearer test-token-${userB.email}`);
     assert.strictEqual(userBSubscribers.body.totalSubscribers, 0, "User B must only see their own subscribers (0)");
 
     // User A checks /subscription/creator/subscribers -> Sees 1 subscriber (User B)
-    const userASubscribers = await request(app)
+    const userASubscribers = await trustedReq(app)
       .get("/subscription/creator/subscribers")
       .set("Authorization", `Bearer test-token-${userA.email}`);
     assert.strictEqual(userASubscribers.body.totalSubscribers, 1, "User A sees 1 subscriber");

@@ -4,10 +4,52 @@ import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
 import WatchParty from "../Modals/WatchParty.js";
 import WatchPartyMessage from "../Modals/WatchPartyMessage.js";
+import { verifyDeviceAndLocationTrust } from "../middleware/auth.js";
+import { isPrivateOrLoopbackIp, normalizeIp } from "./securityService.js";
 
 let io = null;
 
 export const getIO = () => io;
+
+/**
+ * Resolves a Socket.IO user from verified Firebase ID token claims.
+ * Prioritizes verified email before Firebase UID to avoid stale/colliding UID matches
+ * across Firebase project migrations.
+ */
+export const resolveSocketUserFromFirebaseClaims = async (decodedToken) => {
+  const email = decodedToken?.email?.trim().toLowerCase();
+  const uid = decodedToken?.uid;
+
+  if (!email) {
+    throw new Error("Token does not contain email.");
+  }
+
+  let user = await User.findOne({ email });
+  if (!user && uid) {
+    user = await User.findOne({ firebaseUid: uid });
+  }
+
+  if (!user) {
+    user = await User.create({
+      email,
+      name: decodedToken.name || email.split("@")[0],
+      channelname: decodedToken.name || email.split("@")[0],
+      image: decodedToken.picture || "https://github.com/shadcn.png",
+      firebaseUid: uid,
+    });
+  } else if (uid && user.firebaseUid !== uid) {
+    const uidInUse = await User.exists({
+      firebaseUid: uid,
+      _id: { $ne: user._id },
+    });
+    if (!uidInUse) {
+      user.firebaseUid = uid;
+      await user.save();
+    }
+  }
+
+  return user;
+};
 
 export const initSocketServer = (httpServer) => {
   io = new Server(httpServer, {
@@ -61,10 +103,11 @@ export const initSocketServer = (httpServer) => {
         return next(new Error("Authentication required. No token provided."));
       }
 
-      // Test hook for automated test suites or development mock tokens
-      if (token.startsWith("test-token-")) {
+      // Test hook strictly restricted to NODE_ENV === "test"
+      let user = null;
+      if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
         const email = token.replace("test-token-", "").toLowerCase();
-        let user = await User.findOne({ email });
+        user = await User.findOne({ email });
         if (!user) {
           user = await User.create({
             email,
@@ -72,32 +115,61 @@ export const initSocketServer = (httpServer) => {
             channelname: email.split("@")[0],
           });
         }
-        socket.user = user;
-        return next();
+      } else {
+        const firebaseAuth = getFirebaseAuth();
+        if (!firebaseAuth) {
+          return next(new Error("Firebase Admin not configured."));
+        }
+
+        const decodedToken = await firebaseAuth.verifyIdToken(token);
+        if (!decodedToken?.email) {
+          return next(new Error("Token does not contain email."));
+        }
+
+        user = await resolveSocketUserFromFirebaseClaims(decodedToken);
       }
 
-      const firebaseAuth = getFirebaseAuth();
-      if (!firebaseAuth) {
-        return next(new Error("Firebase Admin not configured."));
-      }
-
-      const decodedToken = await firebaseAuth.verifyIdToken(token);
-      const email = decodedToken.email?.toLowerCase();
-      if (!email) {
-        return next(new Error("Token does not contain email."));
-      }
-
-      let user = await User.findOne({
-        $or: [{ firebaseUid: decodedToken.uid }, { email }],
-      });
-
-      if (!user) {
-        user = await User.create({
-          email,
-          name: decodedToken.name || email.split("@")[0],
-          image: decodedToken.picture || "https://github.com/shadcn.png",
-          firebaseUid: decodedToken.uid,
+      // Enforce TrustedDevice, OTP verification, and location trust before allowing Socket.IO connection
+      const rawCookieHeader = socket.handshake.headers?.cookie || "";
+      const parsedCookies = {};
+      if (rawCookieHeader) {
+        rawCookieHeader.split(";").forEach((part) => {
+          const idx = part.indexOf("=");
+          if (idx > 0) {
+            const k = part.slice(0, idx).trim();
+            const v = part.slice(idx + 1).trim();
+            try {
+              parsedCookies[k] = decodeURIComponent(v);
+            } catch {
+              parsedCookies[k] = v;
+            }
+          }
         });
+      }
+
+      const handshakeDeviceId =
+        socket.handshake.auth?.deviceId ||
+        socket.handshake.headers?.["x-device-id"] ||
+        parsedCookies.yourtube_device_id;
+
+      const rawAddr = normalizeIp(socket.handshake.address || "");
+      const hasForwarded = Boolean(socket.handshake.headers?.["x-forwarded-for"]);
+
+      const socketReq = {
+        headers: {
+          ...socket.handshake.headers,
+          ...(handshakeDeviceId ? { "x-device-id": handshakeDeviceId } : {}),
+        },
+        cookies: parsedCookies,
+        // Behind a reverse proxy (private/loopback socket address + x-forwarded-for), let getClientIp resolve rightmost XFF;
+        // otherwise preserve the direct socket peer IP so clients cannot spoof x-forwarded-for directly.
+        ...(rawAddr && !(hasForwarded && isPrivateOrLoopbackIp(rawAddr)) ? { ip: rawAddr } : {}),
+        socket: { remoteAddress: socket.handshake.address },
+      };
+
+      const trust = await verifyDeviceAndLocationTrust(socketReq, user);
+      if (!trust.allowed) {
+        return next(new Error(trust.reason || "Device verification required. Please complete OTP verification."));
       }
 
       socket.user = user;

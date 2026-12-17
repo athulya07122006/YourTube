@@ -27,6 +27,7 @@ import { verifyOtp } from "../controllers/security.js";
 import { streamVideo } from "../services/storageService.js";
 import { generateUploadFilename } from "../filehelper/filehelper.js";
 import { uploadvideo, tryRemuxFaststart } from "../controllers/video.js";
+import { TEST_DEVICE_ID, trustDeviceForUser } from "./fixtures/trustedDeviceFixture.js";
 
 async function runProductionRecoveryTests() {
   console.log("==========================================================");
@@ -124,11 +125,13 @@ async function runProductionRecoveryTests() {
       channelname: "Buyer Channel",
       plan: "free",
     });
+    await trustDeviceForUser(buyerUser._id);
     process.env.RAZORPAY_KEY_ID = "rzp_test_mockkey123456";
     process.env.RAZORPAY_KEY_SECRET = "mock_secret_key_abcdef123456";
     const orderRes = await request(app)
       .post("/payment/create-order")
       .set("Authorization", `Bearer test-token-${buyerUser.email}`)
+      .set("x-device-id", TEST_DEVICE_ID)
       .send({ planId: "silver" });
     assert.strictEqual(orderRes.status, 200);
     const payId = "pay_brevo_buyer_001";
@@ -140,6 +143,7 @@ async function runProductionRecoveryTests() {
     const verifyPayRes = await request(app)
       .post("/payment/verify")
       .set("Authorization", `Bearer test-token-${buyerUser.email}`)
+      .set("x-device-id", TEST_DEVICE_ID)
       .send({
         razorpay_order_id: orderRes.body.orderId,
         razorpay_payment_id: payId,
@@ -154,7 +158,8 @@ async function runProductionRecoveryTests() {
     const paidDoc = await Payment.findOne({ razorpayOrderId: orderRes.body.orderId });
     const manualResendRes = await request(app)
       .post(`/payment/${paidDoc._id}/resend-email`)
-      .set("Authorization", `Bearer test-token-${buyerUser.email}`);
+      .set("Authorization", `Bearer test-token-${buyerUser.email}`)
+      .set("x-device-id", TEST_DEVICE_ID);
     assert.strictEqual(manualResendRes.status, 200);
     assert.strictEqual(manualResendRes.body.recipientEmail, "invoice.buyer@example.com");
     await Payment.deleteMany({ user: buyerUser._id });

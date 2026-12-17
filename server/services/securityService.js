@@ -1,6 +1,110 @@
 import crypto from "crypto";
 import TrustedDevice from "../Modals/TrustedDevice.js";
 
+const GEO_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const GEO_TIMEOUT_MS = 2500;
+const GEO_CACHE_MAX_ENTRIES = 2000;
+const geoCache = new Map();
+
+export const clearGeoCache = () => {
+  geoCache.clear();
+};
+
+const INVALID_GEO_VALUES = new Set([
+  "",
+  "unknown",
+  "unknown city",
+  "unknown state",
+  "null",
+  "undefined",
+  "n/a",
+  "na",
+  "none",
+  "xx",
+]);
+
+export const isValidGeoValue = (value) => {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 && !INVALID_GEO_VALUES.has(trimmed);
+};
+
+const safeDecodeHeader = (value) => {
+  if (!value || typeof value !== "string") return "";
+  const trimmed = value.trim();
+  try {
+    return decodeURIComponent(trimmed);
+  } catch {
+    return trimmed;
+  }
+};
+
+export const normalizeIp = (rawIp) => {
+  if (!rawIp || typeof rawIp !== "string") return "";
+  let ip = rawIp.trim();
+  if (!ip) return "";
+  if (ip.startsWith("[") && ip.endsWith("]")) {
+    ip = ip.slice(1, -1);
+  }
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx > 0) {
+    ip = ip.slice(0, zoneIdx);
+  }
+  if (ip.toLowerCase().startsWith("::ffff:")) {
+    ip = ip.slice(7);
+  }
+  if (ip === "::1" || ip === "0:0:0:0:0:0:0:1") {
+    ip = "127.0.0.1";
+  }
+  return ip;
+};
+
+export const isPrivateOrLoopbackIp = (rawIp) => {
+  const ip = normalizeIp(rawIp).toLowerCase();
+  if (!ip) return true;
+  if (ip === "::1" || ip === "::" || ip === "localhost" || ip === "0.0.0.0") return true;
+  if (ip.startsWith("127.")) return true;
+  if (ip.startsWith("10.")) return true;
+  if (ip.startsWith("192.168.")) return true;
+  if (ip.startsWith("169.254.")) return true;
+  if (/^(fc|fd)[0-9a-f]{2}:/i.test(ip) || ip.startsWith("fe80:")) return true;
+  const parts = ip.split(".");
+  if (parts.length === 4) {
+    const first = Number(parts[0]);
+    const second = Number(parts[1]);
+    if (first === 172 && second >= 16 && second <= 31) return true;
+  }
+  return false;
+};
+
+const extractRightmostForwardedIp = (headerValue) => {
+  if (!headerValue || typeof headerValue !== "string") return "";
+  const parts = headerValue
+    .split(",")
+    .map((part) => normalizeIp(part))
+    .filter(Boolean);
+  return parts.length > 0 ? parts[parts.length - 1] : "";
+};
+
+export const getClientIp = (req) => {
+  // Prefer Express's trusted req.ip (computed using app.set("trust proxy", 1))
+  if (req?.ip) {
+    const trustedIp = normalizeIp(String(req.ip));
+    if (trustedIp) return trustedIp;
+  }
+
+  // Fallback for non-Express objects (e.g. WebSocket handshakes or direct service calls):
+  // take the rightmost proxy-appended entry from x-forwarded-for, never client-controlled leftmost entries.
+  const remoteIp = normalizeIp(String(req?.socket?.remoteAddress || ""));
+  const xff = req?.headers?.["x-forwarded-for"];
+  if (xff && (!remoteIp || isPrivateOrLoopbackIp(remoteIp))) {
+    const forwardedIp = extractRightmostForwardedIp(String(xff));
+    if (forwardedIp) return forwardedIp;
+  }
+
+  return remoteIp || "127.0.0.1";
+};
+
 /**
  * Parses user-agent header to extract browser, operating system, and human-friendly device name.
  */
@@ -29,64 +133,179 @@ export const parseUserAgent = (userAgentString = "") => {
   return { browser, os, deviceName };
 };
 
-/**
- * Extracts client IP and provides approximate geolocation (city, state, country).
- * Honors test headers (x-test-city, x-test-state, x-test-ip) for deterministic testing.
- */
-export const getApproximateLocation = (req) => {
-  // Test overrides (used in automated security test suites)
-  const testCity = req.headers["x-test-city"];
-  const testState = req.headers["x-test-state"];
-  const testCountry = req.headers["x-test-country"];
-  const testIp = req.headers["x-test-ip"];
+const fetchGeoJson = async (url) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), GEO_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) return null;
+    const contentType = response.headers?.get?.("content-type") || "";
+    if (contentType && !contentType.toLowerCase().includes("json")) {
+      return null;
+    }
+    const data = await response.json().catch(() => null);
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+};
 
-  if (testCity || testState) {
-    return {
-      ip: testIp || "127.0.0.1",
-      city: testCity || "Unknown",
-      state: testState || "Unknown",
-      country: testCountry || "India",
+/**
+ * Resolves city, state/region, and country for a public IP via free HTTPS geolocation APIs.
+ * Results are cached in memory for 1 hour to minimize external lookups.
+ */
+export const resolveIpGeolocation = async (ip) => {
+  const normalizedIp = normalizeIp(ip);
+  if (!normalizedIp || isPrivateOrLoopbackIp(normalizedIp)) {
+    return null;
+  }
+
+  const cached = geoCache.get(normalizedIp);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
+  let resolved = null;
+
+  // Primary free HTTPS provider: ipwho.is
+  const primary = await fetchGeoJson(`https://ipwho.is/${encodeURIComponent(normalizedIp)}`);
+  if (primary && primary.success !== false && isValidGeoValue(primary.city) && isValidGeoValue(primary.region)) {
+    resolved = {
+      city: primary.city.trim(),
+      state: primary.region.trim(),
+      country: isValidGeoValue(primary.country) ? primary.country.trim() : "Unknown",
     };
   }
 
-  // Extract IP
-  const forwarded = req.headers["x-forwarded-for"];
-  const ip = forwarded
-    ? forwarded.split(",")[0].trim()
-    : req.headers["x-real-ip"] || req.socket?.remoteAddress || "127.0.0.1";
+  // Fallback free HTTPS provider: ipapi.co
+  if (!resolved) {
+    const secondary = await fetchGeoJson(`https://ipapi.co/${encodeURIComponent(normalizedIp)}/json/`);
+    if (secondary && !secondary.error && isValidGeoValue(secondary.city) && isValidGeoValue(secondary.region)) {
+      resolved = {
+        city: secondary.city.trim(),
+        state: secondary.region.trim(),
+        country: isValidGeoValue(secondary.country_name)
+          ? secondary.country_name.trim()
+          : isValidGeoValue(secondary.country)
+          ? secondary.country.trim()
+          : "Unknown",
+      };
+    }
+  }
 
-  // Check CDN / reverse-proxy geolocation headers if available
-  const headerCity =
-    req.headers["x-vercel-ip-city"] ||
-    req.headers["cf-ipcity"] ||
-    req.headers["x-appengine-city"] ||
-    req.headers["x-client-city"];
-  const headerRegion =
-    req.headers["x-vercel-ip-country-region"] ||
-    req.headers["cf-region"] ||
-    req.headers["x-appengine-region"] ||
-    req.headers["x-client-region"];
-  const headerCountry =
-    req.headers["x-vercel-ip-country"] ||
-    req.headers["cf-ipcountry"] ||
-    req.headers["x-appengine-country"] ||
-    req.headers["x-client-country"];
+  if (resolved) {
+    if (geoCache.size >= GEO_CACHE_MAX_ENTRIES) {
+      const oldestKey = geoCache.keys().next().value;
+      if (oldestKey) geoCache.delete(oldestKey);
+    }
+    geoCache.set(normalizedIp, {
+      value: resolved,
+      expiresAt: Date.now() + GEO_CACHE_TTL_MS,
+    });
+  }
 
-  if (headerCity || headerRegion) {
+  return resolved;
+};
+
+/**
+ * Extracts client IP and resolves approximate geolocation (city, state, country).
+ * - Honors x-test-* headers ONLY when NODE_ENV === "test".
+ * - Ignores client-spoofable headers (such as x-client-city).
+ * - Resolves location from trusted edge proxy headers or server-side IP geolocation.
+ */
+export const getApproximateLocation = async (req) => {
+  const headers = req?.headers || {};
+
+  // Test overrides: strictly restricted to NODE_ENV === "test"
+  if (process.env.NODE_ENV === "test") {
+    const testCity = headers["x-test-city"];
+    const testState = headers["x-test-state"];
+    const testCountry = headers["x-test-country"];
+    const testIp = headers["x-test-ip"];
+
+    if (testCity || testState) {
+      const validCity = isValidGeoValue(testCity) ? String(testCity).trim() : "Unknown";
+      const validState = isValidGeoValue(testState) ? String(testState).trim() : "Unknown";
+      const locationAvailable = isValidGeoValue(validCity) && isValidGeoValue(validState);
+      return {
+        ip: normalizeIp(testIp) || getClientIp(req),
+        city: validCity,
+        state: validState,
+        country: isValidGeoValue(testCountry) ? String(testCountry).trim() : "India",
+        locationAvailable,
+      };
+    }
+
+    if (testIp) {
+      const resolvedTestIp = normalizeIp(testIp);
+      const geoFromTestIp = await resolveIpGeolocation(resolvedTestIp);
+      if (geoFromTestIp) {
+        return {
+          ip: resolvedTestIp,
+          city: geoFromTestIp.city,
+          state: geoFromTestIp.state,
+          country: geoFromTestIp.country,
+          locationAvailable: true,
+        };
+      }
+      return {
+        ip: resolvedTestIp || "127.0.0.1",
+        city: "Unknown",
+        state: "Unknown",
+        country: "Unknown",
+        locationAvailable: false,
+      };
+    }
+  }
+
+  const ip = getClientIp(req);
+
+  // Trusted platform reverse-proxy geolocation headers (Render / Cloudflare / Vercel / AppEngine)
+  const proxyCity = safeDecodeHeader(
+    headers["x-vercel-ip-city"] || headers["cf-ipcity"] || headers["x-appengine-city"] || ""
+  );
+  const proxyRegion = safeDecodeHeader(
+    headers["x-vercel-ip-country-region"] || headers["cf-region"] || headers["x-appengine-region"] || ""
+  );
+  const proxyCountry = safeDecodeHeader(
+    headers["x-vercel-ip-country"] || headers["cf-ipcountry"] || headers["x-appengine-country"] || ""
+  );
+
+  if (isValidGeoValue(proxyCity) && isValidGeoValue(proxyRegion)) {
     return {
       ip,
-      city: headerCity ? String(headerCity).trim() : "Unknown",
-      state: headerRegion ? String(headerRegion).trim() : "Unknown",
-      country: headerCountry ? String(headerCountry).trim() : "India",
+      city: proxyCity,
+      state: proxyRegion,
+      country: isValidGeoValue(proxyCountry) ? proxyCountry : "India",
+      locationAvailable: true,
     };
   }
 
-  // Legitimate location fallback: if precise location is unavailable, mark as Unknown
+  // Server-side IP geolocation for public IPs (production & real reverse-proxied requests)
+  const geo = await resolveIpGeolocation(ip);
+  if (geo) {
+    return {
+      ip,
+      city: geo.city,
+      state: geo.state,
+      country: geo.country,
+      locationAvailable: true,
+    };
+  }
+
+  // Fallback when geolocation is unavailable or IP is local/private
   return {
     ip,
     city: "Unknown",
     state: "Unknown",
-    country: "Unknown",
+    country: isValidGeoValue(proxyCountry) ? proxyCountry : "Unknown",
+    locationAvailable: false,
   };
 };
 
@@ -107,28 +326,61 @@ export const hashDeviceId = (deviceId) => {
 };
 
 /**
- * Evaluates whether a login attempt is from a recognized trusted device and location.
+ * Evaluates whether a login or authenticated request is from a recognized trusted device and location.
  * Triggers OTP verification if:
- * 1. Device is new/untrusted for this user.
+ * 1. Device ID is missing (when requireExistingDeviceId is true) or unrecognized/untrusted.
  * 2. Device was revoked.
  * 3. City is unseen/new for this user.
  * 4. State is unseen/new for this user.
+ * 5. Geolocation is unavailable/invalid and cannot confirm a previously verified location/session.
  */
-export const evaluateLoginSecurity = async (user, req) => {
-  let deviceId = req.headers["x-device-id"] || req.cookies?.yourtube_device_id;
-  let isNewGeneratedId = false;
+export const evaluateLoginSecurity = async (user, req, options = {}) => {
+  const { requireExistingDeviceId = false, isLoginAttempt = true } = options;
 
-  if (!deviceId) {
+  let deviceId = req?.headers?.["x-device-id"] || req?.cookies?.yourtube_device_id;
+  let isNewGeneratedId = false;
+  const isMissingDeviceId = !deviceId || !String(deviceId).trim();
+
+  if (isMissingDeviceId) {
+    if (requireExistingDeviceId) {
+      const location = await getApproximateLocation(req);
+      const ua = parseUserAgent(req?.headers?.["user-agent"]);
+      return {
+        status: "otp_required",
+        reason: "Device identifier missing. Security verification required.",
+        requiresOtp: true,
+        isMissingDeviceId: true,
+        isNewDevice: true,
+        isNewCity: false,
+        isNewState: false,
+        isLocationUnavailable: !location.locationAvailable,
+        deviceId: null,
+        isNewGeneratedId: false,
+        hashedDeviceId: null,
+        deviceMetadata: {
+          deviceName: ua.deviceName,
+          browser: ua.browser,
+          os: ua.os,
+          ip: location.ip,
+          city: location.city,
+          state: location.state,
+          country: location.country,
+        },
+      };
+    }
     deviceId = generateSecureDeviceId();
     isNewGeneratedId = true;
+  } else {
+    deviceId = String(deviceId).trim();
   }
 
   const hashedDeviceId = hashDeviceId(deviceId);
-  const location = getApproximateLocation(req);
-  const ua = parseUserAgent(req.headers["user-agent"]);
+  const location = await getApproximateLocation(req);
+  const ua = parseUserAgent(req?.headers?.["user-agent"]);
 
-  const currentCity = location.city?.trim();
-  const currentState = location.state?.trim();
+  const currentCity = location.city?.trim() || "Unknown";
+  const currentState = location.state?.trim() || "Unknown";
+  const hasValidLocation = Boolean(location.locationAvailable && isValidGeoValue(currentCity) && isValidGeoValue(currentState));
 
   // Find if this exact device is currently trusted for this user
   const matchingDevice = await TrustedDevice.findOne({
@@ -136,39 +388,67 @@ export const evaluateLoginSecurity = async (user, req) => {
     hashedDeviceId,
   });
 
-  const isDeviceTrusted = matchingDevice && matchingDevice.isTrusted && !matchingDevice.isRevoked;
+  const isDeviceTrusted = Boolean(
+    !isNewGeneratedId &&
+      matchingDevice &&
+      matchingDevice.isTrusted &&
+      !matchingDevice.isRevoked
+  );
 
-  // Retrieve all trusted, non-revoked devices for this user to check known locations
+  // Retrieve all trusted, non-revoked devices for this user to check known verified locations
   const allUserTrustedDevices = await TrustedDevice.find({
     user: user._id,
     isTrusted: true,
     isRevoked: false,
   });
 
-  // If user has NO existing trusted devices, this is their first device / location setup
-  // BUT per prompt requirements: "New device, city or state: require additional OTP verification."
-  // So if device is not trusted, require OTP:
+  const knownCities = allUserTrustedDevices
+    .map((d) => d.city?.trim())
+    .filter((c) => isValidGeoValue(c))
+    .map((c) => c.toLowerCase());
+
+  const knownStates = allUserTrustedDevices
+    .map((d) => d.state?.trim())
+    .filter((s) => isValidGeoValue(s))
+    .map((s) => s.toLowerCase());
+
   let isNewDevice = !isDeviceTrusted;
   let isNewCity = false;
   let isNewState = false;
+  let isLocationUnavailable = false;
 
-  if (allUserTrustedDevices.length > 0) {
-    const knownCities = allUserTrustedDevices
-      .map((d) => d.city?.trim().toLowerCase())
-      .filter(Boolean);
-    const knownStates = allUserTrustedDevices
-      .map((d) => d.state?.trim().toLowerCase())
-      .filter(Boolean);
-
-    if (currentCity && !knownCities.includes(currentCity.toLowerCase())) {
-      isNewCity = true;
+  if (hasValidLocation) {
+    if (allUserTrustedDevices.length > 0) {
+      if (knownCities.length === 0 || !knownCities.includes(currentCity.toLowerCase())) {
+        isNewCity = true;
+      }
+      if (knownStates.length === 0 || !knownStates.includes(currentState.toLowerCase())) {
+        isNewState = true;
+      }
     }
-    if (currentState && !knownStates.includes(currentState.toLowerCase())) {
-      isNewState = true;
+  } else {
+    // Geolocation is unavailable or invalid: NEVER treat "Unknown" as a trusted city/state match.
+    const isLoopback = isPrivateOrLoopbackIp(location.ip);
+    const hasExistingVerifiedLocations = knownCities.length > 0 || knownStates.length > 0;
+    const sameIpAsTrustedDevice = Boolean(matchingDevice?.ip && matchingDevice.ip === location.ip);
+    const deviceVerifiedDuringGeoOutage = Boolean(
+      isDeviceTrusted &&
+        sameIpAsTrustedDevice &&
+        !isValidGeoValue(matchingDevice?.city) &&
+        !isValidGeoValue(matchingDevice?.state)
+    );
+
+    if (!isLoopback && isLoginAttempt) {
+      // Fresh login from a public IP with unavailable geolocation cannot verify city/state -> require OTP
+      isLocationUnavailable = true;
+    } else if (!deviceVerifiedDuringGeoOutage && (hasExistingVerifiedLocations || !sameIpAsTrustedDevice)) {
+      // Allow continuity ONLY when this exact device completed OTP during the GeoIP outage on the exact same IP.
+      // Otherwise reject when verified locations exist or IP changed while geolocation is unavailable.
+      isLocationUnavailable = true;
     }
   }
 
-  const requiresOtp = isNewDevice || isNewCity || isNewState;
+  const requiresOtp = isNewDevice || isNewCity || isNewState || isLocationUnavailable;
 
   let reason = null;
   if (matchingDevice?.isRevoked) {
@@ -179,15 +459,19 @@ export const evaluateLoginSecurity = async (user, req) => {
     reason = `New location detected (City: ${currentCity}). Security verification required.`;
   } else if (isNewState) {
     reason = `New location detected (State: ${currentState}). Security verification required.`;
+  } else if (isLocationUnavailable) {
+    reason = "Location could not be verified. Security verification required.";
   }
 
   return {
     status: requiresOtp ? "otp_required" : "allowed",
     reason,
     requiresOtp,
+    isMissingDeviceId: false,
     isNewDevice,
     isNewCity,
     isNewState,
+    isLocationUnavailable,
     deviceId,
     isNewGeneratedId,
     hashedDeviceId,

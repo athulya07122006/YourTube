@@ -415,11 +415,19 @@ export default function WatchPartyRoomPage() {
     }
 
     const token =
-      (typeof window !== "undefined" && localStorage.getItem("yourtube_token")) ||
-      "test-token-" + (user.email || "guest@yourtube.com");
+      typeof window !== "undefined" ? localStorage.getItem("yourtube_token") : null;
+
+    if (!token) {
+      console.warn("[Socket.IO] Missing authentication token for watch party connection.");
+      return;
+    }
+
+    const deviceId =
+      typeof window !== "undefined" ? localStorage.getItem("yourtube_device_id") : null;
 
     const socket = io(backendUrl, {
-      auth: { token },
+      auth: { token, ...(deviceId ? { deviceId } : {}) },
+      withCredentials: true,
       transports: ["websocket", "polling"],
     });
 

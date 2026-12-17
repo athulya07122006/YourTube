@@ -45,7 +45,7 @@ routes.get("/devices", verifyAuth, getUserDevices);
 routes.delete("/devices/:id", verifyAuth, revokeDevice);
 routes.get("/login-history", verifyAuth, getLoginHistory);
 
-routes.get("/:id", getuserbyid);
+routes.get("/:id", optionalAuth, getuserbyid);
 routes.patch("/update/:id", verifyAuth, updateprofile);
 
 export default routes;

@@ -1,7 +1,7 @@
 import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
-import { hashDeviceId } from "../services/securityService.js";
+import { evaluateLoginSecurity, hashDeviceId } from "../services/securityService.js";
 
 const isUserConfiguredAsModerator = (email) => {
   if (!email) return false;
@@ -12,29 +12,65 @@ const isUserConfiguredAsModerator = (email) => {
   return modEmails.includes(email.toLowerCase());
 };
 
-const checkUnverifiedSessionChallenge = async (req, user) => {
-  const url = req.originalUrl || req.url || "";
-  // Exclude routes specifically designed for checking and completing login security / OTP
-  if (url.includes("/login-security") || url.includes("/otp/")) {
-    return null;
+/**
+ * Verifies that the incoming request or socket handshake originates from a
+ * verified, non-revoked TrustedDevice whose location is authorized and has no
+ * pending unused OTP challenge.
+ */
+export const verifyDeviceAndLocationTrust = async (req, user) => {
+  const deviceId = req?.headers?.["x-device-id"] || req?.cookies?.yourtube_device_id;
+  if (!deviceId || !String(deviceId).trim()) {
+    return {
+      allowed: false,
+      reason: "Device verification required. Please complete OTP verification to access protected resources.",
+      isMissingDeviceId: true,
+    };
   }
 
-  const deviceId = req.headers["x-device-id"] || req.cookies?.yourtube_device_id;
-  if (deviceId && user) {
-    const hashedDeviceId = hashDeviceId(deviceId);
-    const activeChallenge = await OTPChallenge.findOne({
-      user: user._id,
-      "deviceMetadata.hashedDeviceId": hashedDeviceId,
-      isUsed: false,
-      expiresAt: { $gt: new Date() },
-    });
-    return activeChallenge;
+  const hashedDeviceId = hashDeviceId(deviceId);
+
+  // Any unused OTP challenge (even if expired) blocks access until resolved by a valid verification
+  const pendingChallenge = await OTPChallenge.findOne({
+    user: user._id,
+    "deviceMetadata.hashedDeviceId": hashedDeviceId,
+    isUsed: false,
+  }).sort({ createdAt: -1 });
+
+  if (pendingChallenge) {
+    const isExpired = new Date() > new Date(pendingChallenge.expiresAt);
+    return {
+      allowed: false,
+      reason: isExpired
+        ? "Your OTP has expired. Please request a new one."
+        : "Device verification required. Please complete OTP verification to access protected resources.",
+      challengeId: pendingChallenge.challengeId,
+      isExpired,
+    };
   }
-  return null;
+
+  const assessment = await evaluateLoginSecurity(user, req, {
+    requireExistingDeviceId: true,
+    isLoginAttempt: false,
+  });
+
+  if (assessment.status !== "allowed") {
+    return {
+      allowed: false,
+      reason:
+        assessment.reason ||
+        "Device verification required. Please complete OTP verification to access protected resources.",
+      isNewDevice: assessment.isNewDevice,
+      isNewCity: assessment.isNewCity,
+      isNewState: assessment.isNewState,
+      isLocationUnavailable: assessment.isLocationUnavailable,
+    };
+  }
+
+  return { allowed: true, assessment };
 };
 
 /**
- * Middleware: Verify Firebase ID Token
+ * Middleware: Verify Firebase ID Token & Enforce Trusted Device + Location Verification
  * Does NOT trust client-supplied user IDs or emails.
  * Derives user identity strictly from verified Firebase token.
  */
@@ -46,8 +82,11 @@ export const verifyAuth = async (req, res, next) => {
     }
 
     const token = authHeader.split(" ")[1];
+    const url = req.originalUrl || req.url || "";
+    const isSecurityVerificationRoute =
+      url.includes("/login-security") || url.includes("/otp/");
 
-    // Testing hook: in test environment, allow mock tokens for automated test suites
+    // Testing hook: in test environment ONLY, allow mock tokens for automated test suites
     if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
       const email = token.replace("test-token-", "").toLowerCase();
       let user = await User.findOne({ email });
@@ -69,13 +108,16 @@ export const verifyAuth = async (req, res, next) => {
       req.user = user;
       req.firebaseUser = { uid: "test-uid-" + email, email };
 
-      const pendingChallenge = await checkUnverifiedSessionChallenge(req, user);
-      if (pendingChallenge) {
-        return res.status(403).json({
-          message: "Device verification required. Please complete OTP verification to access protected resources.",
-          requiresOtp: true,
-          challengeId: pendingChallenge.challengeId,
-        });
+      if (!isSecurityVerificationRoute) {
+        const trust = await verifyDeviceAndLocationTrust(req, user);
+        if (!trust.allowed) {
+          return res.status(403).json({
+            message: trust.reason,
+            requiresOtp: true,
+            ...(trust.challengeId ? { challengeId: trust.challengeId } : {}),
+            ...(trust.isExpired ? { isExpired: true } : {}),
+          });
+        }
       }
 
       return next();
@@ -102,10 +144,12 @@ export const verifyAuth = async (req, res, next) => {
     const lowerEmail = email.toLowerCase();
     const isMod = isUserConfiguredAsModerator(lowerEmail);
 
-    // Lookup user in MongoDB or provision if first-time sign-in
-    let user = await User.findOne({
-      $or: [{ firebaseUid: uid }, { email: lowerEmail }],
-    });
+    // Prioritize verified email match first so account identity & OTP destination
+    // always stay bound to the authenticating email even across Firebase UID changes.
+    let user = await User.findOne({ email: lowerEmail });
+    if (!user && uid) {
+      user = await User.findOne({ firebaseUid: uid });
+    }
 
     if (!user) {
       user = await User.create({
@@ -118,9 +162,12 @@ export const verifyAuth = async (req, res, next) => {
       });
     } else {
       let needsSave = false;
-      if (!user.firebaseUid) {
-        user.firebaseUid = uid;
-        needsSave = true;
+      if (uid && user.firebaseUid !== uid) {
+        const uidInUse = await User.exists({ firebaseUid: uid, _id: { $ne: user._id } });
+        if (!uidInUse) {
+          user.firebaseUid = uid;
+          needsSave = true;
+        }
       }
       if (isMod && (!user.isModerator || user.role !== "moderator")) {
         user.isModerator = true;
@@ -135,13 +182,16 @@ export const verifyAuth = async (req, res, next) => {
     req.user = user;
     req.firebaseUser = decodedToken;
 
-    const pendingChallenge = await checkUnverifiedSessionChallenge(req, user);
-    if (pendingChallenge) {
-      return res.status(403).json({
-        message: "Device verification required. Please complete OTP verification to access protected resources.",
-        requiresOtp: true,
-        challengeId: pendingChallenge.challengeId,
-      });
+    if (!isSecurityVerificationRoute) {
+      const trust = await verifyDeviceAndLocationTrust(req, user);
+      if (!trust.allowed) {
+        return res.status(403).json({
+          message: trust.reason,
+          requiresOtp: true,
+          ...(trust.challengeId ? { challengeId: trust.challengeId } : {}),
+          ...(trust.isExpired ? { isExpired: true } : {}),
+        });
+      }
     }
 
     next();
@@ -153,8 +203,8 @@ export const verifyAuth = async (req, res, next) => {
 
 /**
  * Middleware: Optional Authentication
- * If a valid token is provided, populates req.user.
- * If no token or invalid, leaves req.user = null and continues without failing.
+ * If a valid token is provided, populates req.user ONLY if the device is verified
+ * (or on login/OTP endpoints themselves). Otherwise leaves req.user = null.
  */
 export const optionalAuth = async (req, res, next) => {
   try {
@@ -165,27 +215,48 @@ export const optionalAuth = async (req, res, next) => {
     }
 
     const token = authHeader.split(" ")[1];
+    const urlPath = (req.originalUrl || req.url || "").split("?")[0];
+    const isAuthBootstrapRoute =
+      urlPath.endsWith("/login") || urlPath.includes("/otp/");
+
+    let user = null;
+    let firebaseUser = null;
 
     if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
       const email = token.replace("test-token-", "").toLowerCase();
-      const user = await User.findOne({ email });
-      req.user = user || null;
-      return next();
+      user = await User.findOne({ email });
+      firebaseUser = { uid: "test-uid-" + email, email };
+    } else {
+      const firebaseAuth = getFirebaseAuth();
+      if (!firebaseAuth) {
+        req.user = null;
+        return next();
+      }
+
+      const decodedToken = await firebaseAuth.verifyIdToken(token);
+      const lowerEmail = decodedToken.email?.toLowerCase();
+      user = lowerEmail ? await User.findOne({ email: lowerEmail }) : null;
+      if (!user && decodedToken.uid) {
+        user = await User.findOne({ firebaseUid: decodedToken.uid });
+      }
+      firebaseUser = decodedToken;
     }
 
-    const firebaseAuth = getFirebaseAuth();
-    if (!firebaseAuth) {
+    if (!user) {
       req.user = null;
       return next();
     }
 
-    const decodedToken = await firebaseAuth.verifyIdToken(token);
-    const user = await User.findOne({
-      $or: [{ firebaseUid: decodedToken.uid }, { email: decodedToken.email.toLowerCase() }],
-    });
+    if (!isAuthBootstrapRoute) {
+      const trust = await verifyDeviceAndLocationTrust(req, user);
+      if (!trust.allowed) {
+        req.user = null;
+        return next();
+      }
+    }
 
-    req.user = user || null;
-    req.firebaseUser = decodedToken;
+    req.user = user;
+    req.firebaseUser = firebaseUser;
     next();
   } catch (error) {
     req.user = null;

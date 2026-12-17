@@ -23,6 +23,11 @@ import Comment from "../Modals/comment.js";
 import Like from "../Modals/like.js";
 import WatchLater from "../Modals/watchlater.js";
 import History from "../Modals/history.js";
+import {
+  TEST_DEVICE_ID,
+  trustDeviceForUser,
+  requestWithDevice,
+} from "./fixtures/trustedDeviceFixture.js";
 
 async function runTestSuite() {
   console.log("==================================================");
@@ -71,6 +76,8 @@ async function runTestSuite() {
     assert([200, 201].includes(secondUserRes.status));
     secondUser = secondUserRes.body.result;
     assert.strictEqual(secondUser.email, "bob@example.com");
+    await trustDeviceForUser(testUser._id);
+    await trustDeviceForUser(secondUser._id);
     console.log(`   ✅ Second user created with ID: ${secondUser._id}\n`);
 
     // -------------------------------------------------------------
@@ -78,7 +85,8 @@ async function runTestSuite() {
     // -------------------------------------------------------------
     console.log("👉 [3/10] Testing User Profile Updates & Ownership...");
     // 3a: Authorized update
-    const updateRes = await request(app)
+    const authedRequest = requestWithDevice(app, TEST_DEVICE_ID);
+    const updateRes = await authedRequest
       .patch(`/user/update/${testUser._id}`)
       .set("Authorization", "Bearer test-token-alice@example.com")
       .send({ channelname: "Alice Tech Channel", description: "Tech tutorials and reviews" });
@@ -89,7 +97,7 @@ async function runTestSuite() {
     console.log("   ✅ Channel profile updated successfully.");
 
     // 3b: Unauthorized update (Bob trying to update Alice's channel)
-    const forbiddenUpdateRes = await request(app)
+    const forbiddenUpdateRes = await authedRequest
       .patch(`/user/update/${testUser._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ channelname: "Hacked Channel" });
@@ -105,7 +113,7 @@ async function runTestSuite() {
     // 4a. Verify that a fake text file renamed as .mp4 is REJECTED with 400
     const fakeTextPath = path.join(testUploadsDir, "fake_text_renamed.mp4");
     fs.writeFileSync(fakeTextPath, "This is plain text claiming to be a video.");
-    const rejectedRes = await request(app)
+    const rejectedRes = await authedRequest
       .post("/video/upload")
       .set("Authorization", "Bearer test-token-alice@example.com")
       .field("videotitle", "Malicious / Corrupt Video Upload")
@@ -124,7 +132,7 @@ async function runTestSuite() {
     const fixturePath = path.resolve("test", "fixtures", "valid_test_video.mp4");
     assert(fs.existsSync(fixturePath), "Test fixture valid_test_video.mp4 must exist");
 
-    const uploadRes = await request(app)
+    const uploadRes = await authedRequest
       .post("/video/upload")
       .set("Authorization", "Bearer test-token-alice@example.com")
       .field("videotitle", "Learn Next.js & MongoDB in 2026")
@@ -194,7 +202,7 @@ async function runTestSuite() {
     // -------------------------------------------------------------
     console.log("👉 [7/10] Testing Like Toggle & Duplicate Prevention...");
     // 7a: Bob likes Alice's video
-    const likeRes1 = await request(app)
+    const likeRes1 = await authedRequest
       .post(`/like/${uploadedVideo._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ userId: secondUser._id });
@@ -207,7 +215,7 @@ async function runTestSuite() {
     console.log("   ✅ Video liked: count incremented to 1.");
 
     // 7b: Check like status
-    const likeStatusRes = await request(app)
+    const likeStatusRes = await authedRequest
       .get(`/like/status/${uploadedVideo._id}?userId=${secondUser._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com");
     assert.strictEqual(likeStatusRes.body.liked, true);
@@ -218,7 +226,7 @@ async function runTestSuite() {
     console.log("   ✅ Duplicate prevention verified: exactly 1 like record in MongoDB.");
 
     // 7d: Toggle like off
-    const likeRes2 = await request(app)
+    const likeRes2 = await authedRequest
       .post(`/like/${uploadedVideo._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ userId: secondUser._id });
@@ -234,7 +242,7 @@ async function runTestSuite() {
     // -------------------------------------------------------------
     console.log("👉 [8/10] Testing Watch Later Toggle & Management...");
     // 8a: Save to watch later
-    const wlRes1 = await request(app)
+    const wlRes1 = await authedRequest
       .post(`/watch/${uploadedVideo._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ userId: secondUser._id });
@@ -250,7 +258,7 @@ async function runTestSuite() {
     console.log("   ✅ Video added to Watch Later and retrieved with populated video data.");
 
     // 8c: Remove from watch later
-    const delWlRes = await request(app)
+    const delWlRes = await authedRequest
       .delete(`/watch/${uploadedVideo._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ userId: secondUser._id });
@@ -265,7 +273,7 @@ async function runTestSuite() {
     // -------------------------------------------------------------
     console.log("👉 [9/10] Testing Watch History Recording & Clearing...");
     // 9a: Record history for Bob
-    const histRes = await request(app)
+    const histRes = await authedRequest
       .post(`/history/${uploadedVideo._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ userId: secondUser._id });
@@ -301,7 +309,7 @@ async function runTestSuite() {
     // -------------------------------------------------------------
     console.log("👉 [10/10] Testing Comments CRUD & Ownership Checks...");
     // 10a: Bob posts a comment on Alice's video
-    const postCommentRes = await request(app)
+    const postCommentRes = await authedRequest
       .post("/comment/postcomment")
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({
@@ -324,7 +332,7 @@ async function runTestSuite() {
     console.log("   ✅ Comments retrieved for video.");
 
     // 10c: Bob edits his own comment
-    const editCommentRes = await request(app)
+    const editCommentRes = await authedRequest
       .post(`/comment/editcomment/${testComment._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com")
       .send({ commentbody: "Updated comment: Super awesome tutorial!" });
@@ -334,7 +342,7 @@ async function runTestSuite() {
     console.log("   ✅ Comment updated by owner.");
 
     // 10d: Alice attempts to edit Bob's comment (Unauthorized)
-    const unauthorizedEditRes = await request(app)
+    const unauthorizedEditRes = await authedRequest
       .post(`/comment/editcomment/${testComment._id}`)
       .set("Authorization", "Bearer test-token-alice@example.com")
       .send({ commentbody: "Malicious edit" });
@@ -343,7 +351,7 @@ async function runTestSuite() {
     console.log("   ✅ Ownership security verified: cross-user comment edit rejected with 403.");
 
     // 10e: Bob deletes his comment
-    const deleteCommentRes = await request(app)
+    const deleteCommentRes = await authedRequest
       .delete(`/comment/deletecomment/${testComment._id}`)
       .set("Authorization", "Bearer test-token-bob@example.com");
 

@@ -7,6 +7,10 @@ const OTP_SECRET_SALT = process.env.OTP_SECRET || "yourtube_production_otp_salt_
 const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 const RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 const MAX_ATTEMPTS = 5;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const normalizeEmail = (value = "") => String(value || "").trim().toLowerCase();
+const normalizeLocationValue = (value = "") => String(value || "").trim().toLowerCase();
 
 /**
  * Hashes OTP with secret salt before database persistence.
@@ -33,11 +37,88 @@ export const createAndSendOTPChallenge = async ({
   user,
   deviceMetadata,
   preferredMethod = "email",
+  recipientEmail,
+  reuseRecentChallenge = false,
 }) => {
+  const isTestMode = process.env.NODE_ENV === "test";
+  const resolvedEmail = normalizeEmail(recipientEmail || user?.email);
+
+  let deliveryMethod = preferredMethod;
+  let destination = resolvedEmail;
+
+  if (preferredMethod === "sms") {
+    if (user?.phoneNumber && isSMSConfigured()) {
+      deliveryMethod = "sms";
+      destination = user.phoneNumber;
+    } else {
+      // Fallback to email per requirement
+      deliveryMethod = "email";
+      destination = resolvedEmail;
+    }
+  }
+
+  if (deliveryMethod === "email" && (!resolvedEmail || !EMAIL_PATTERN.test(resolvedEmail))) {
+    console.warn(
+      `[OTP] Cannot issue email OTP challenge for user=${user?._id || "unknown"}: missing or invalid recipient email.`
+    );
+    return {
+      challengeId: null,
+      deliveryMethod: "email",
+      maskedDestination: "",
+      expiresAt: null,
+      cooldownSeconds: 0,
+      emailSent: false,
+      deliveryFailed: true,
+      deliveryStatus: "invalid_recipient",
+      errorCode: "INVALID_RECIPIENT_EMAIL",
+      publicError: "Unable to send verification OTP because no valid email address is associated with this account.",
+      emailError: isTestMode ? "Valid recipient email is required." : null,
+    };
+  }
+
+  const now = new Date();
+
+  // Prevent duplicate concurrent auth syncs from invalidating an OTP email that was just sent cleanly
+  if (reuseRecentChallenge && deliveryMethod === "email" && deviceMetadata?.hashedDeviceId) {
+    const activeSentChallenge = await OTPChallenge.findOne({
+      user: user._id,
+      isUsed: false,
+      deliveryMethod: "email",
+      deliveryStatus: "sent",
+      destination: resolvedEmail,
+      "deviceMetadata.hashedDeviceId": deviceMetadata.hashedDeviceId,
+      expiresAt: { $gt: now },
+      lastSentAt: { $gt: new Date(now.getTime() - RESEND_COOLDOWN_MS) },
+    }).sort({ createdAt: -1 });
+
+    if (
+      activeSentChallenge &&
+      (activeSentChallenge.attempts || 0) < (activeSentChallenge.maxAttempts || MAX_ATTEMPTS) &&
+      normalizeLocationValue(activeSentChallenge.deviceMetadata?.city) ===
+        normalizeLocationValue(deviceMetadata?.city) &&
+      normalizeLocationValue(activeSentChallenge.deviceMetadata?.state) ===
+        normalizeLocationValue(deviceMetadata?.state)
+    ) {
+      const elapsedMs = now.getTime() - new Date(activeSentChallenge.lastSentAt).getTime();
+      const cooldownSeconds = Math.max(1, Math.ceil((RESEND_COOLDOWN_MS - elapsedMs) / 1000));
+      return {
+        challengeId: activeSentChallenge.challengeId,
+        deliveryMethod: activeSentChallenge.deliveryMethod,
+        maskedDestination: maskEmail(resolvedEmail),
+        expiresAt: activeSentChallenge.expiresAt,
+        cooldownSeconds,
+        emailSent: true,
+        deliveryFailed: false,
+        deliveryStatus: "sent",
+        reused: true,
+        emailError: null,
+      };
+    }
+  }
+
   const challengeId = crypto.randomUUID();
   const rawOtp = generateSecureOTP();
   const hashedOtp = hashOtp(rawOtp);
-  const now = new Date();
   const expiresAt = new Date(now.getTime() + OTP_EXPIRY_MS);
 
   // Invalidate any previous unused active challenges for this user
@@ -46,26 +127,13 @@ export const createAndSendOTPChallenge = async ({
     { $set: { isUsed: true } }
   );
 
-  let deliveryMethod = preferredMethod;
-  let destination = user.email;
-
-  if (preferredMethod === "sms") {
-    if (user.phoneNumber && isSMSConfigured()) {
-      deliveryMethod = "sms";
-      destination = user.phoneNumber;
-    } else {
-      // Fallback to email per requirement
-      deliveryMethod = "email";
-      destination = user.email;
-    }
-  }
-
   // Create challenge record in DB (stores ONLY hashed OTP)
   const challenge = await OTPChallenge.create({
     user: user._id,
     challengeId,
     hashedOtp,
     deliveryMethod,
+    deliveryStatus: "pending",
     destination,
     attempts: 0,
     maxAttempts: MAX_ATTEMPTS,
@@ -79,7 +147,7 @@ export const createAndSendOTPChallenge = async ({
   let dispatchResult = null;
   if (deliveryMethod === "email") {
     dispatchResult = await sendSecurityOtpEmail({
-      toEmail: user.email,
+      toEmail: resolvedEmail,
       otp: rawOtp, // transmitted securely in email, never stored
       userName: user.name || user.channelname || "Subscriber",
       deviceName: deviceMetadata?.deviceName || "New Device",
@@ -98,13 +166,13 @@ export const createAndSendOTPChallenge = async ({
     // If SMS fails, fallback to email
     if (!dispatchResult.success && dispatchResult.fallbackToEmail) {
       deliveryMethod = "email";
-      destination = user.email;
+      destination = resolvedEmail;
       challenge.deliveryMethod = "email";
-      challenge.destination = user.email;
+      challenge.destination = resolvedEmail;
       await challenge.save();
 
       dispatchResult = await sendSecurityOtpEmail({
-        toEmail: user.email,
+        toEmail: resolvedEmail,
         otp: rawOtp,
         userName: user.name || user.channelname || "Subscriber",
         deviceName: deviceMetadata?.deviceName || "New Device",
@@ -116,24 +184,42 @@ export const createAndSendOTPChallenge = async ({
     }
   }
 
-  // For unit tests: in test mode, return testOtp for assertion purposes ONLY
-  const isTestMode = process.env.NODE_ENV === "test";
   const emailSent = Boolean(dispatchResult?.success);
+  const deliveryStatus = emailSent ? "sent" : dispatchResult?.status || "failed";
+  const isNotConfigured = deliveryStatus === "not_configured";
 
   if (!emailSent) {
+    console.warn(
+      `[OTP] Security OTP email delivery failed for user=${user._id} destination=${maskEmail(resolvedEmail)} status=${deliveryStatus}`
+    );
     // Allow immediate resend when initial delivery failed instead of enforcing a 60s cooldown
+    challenge.deliveryStatus = "failed";
     challenge.lastSentAt = new Date(0);
+    await challenge.save();
+  } else {
+    challenge.deliveryStatus = "sent";
     await challenge.save();
   }
 
   return {
     challengeId,
     deliveryMethod,
-    maskedDestination: deliveryMethod === "email" ? maskEmail(user.email) : maskPhoneNumber(user.phoneNumber),
+    maskedDestination: deliveryMethod === "email" ? maskEmail(resolvedEmail) : maskPhoneNumber(user.phoneNumber),
     expiresAt,
     cooldownSeconds: emailSent ? 60 : 0,
     emailSent,
     deliveryFailed: !emailSent,
+    deliveryStatus,
+    errorCode: emailSent
+      ? null
+      : isNotConfigured
+      ? "EMAIL_NOT_CONFIGURED"
+      : "EMAIL_DELIVERY_FAILED",
+    publicError: emailSent
+      ? null
+      : isNotConfigured
+      ? "Email delivery is not configured for OTP verification right now."
+      : "Unable to send the OTP right now. Please try again later.",
     emailError: isTestMode ? (dispatchResult?.error || null) : null,
     ...(isTestMode ? { _testOtp: rawOtp } : {}),
   };
@@ -142,7 +228,7 @@ export const createAndSendOTPChallenge = async ({
 /**
  * Resends OTP for an active challenge with cooldown and rate limiting.
  */
-export const resendOTP = async (challengeId, user) => {
+export const resendOTP = async (challengeId, user, options = {}) => {
   const challenge = await OTPChallenge.findOne({ challengeId, user: user._id });
   if (!challenge) {
     return { success: false, error: "Your OTP has expired. Please request a new one." };
@@ -150,6 +236,18 @@ export const resendOTP = async (challengeId, user) => {
 
   if (challenge.isUsed) {
     return { success: false, error: "Your OTP has expired. Please request a new one." };
+  }
+
+  const resolvedEmail = normalizeEmail(
+    options?.recipientEmail || challenge.destination || user?.email
+  );
+  if (!resolvedEmail || !EMAIL_PATTERN.test(resolvedEmail)) {
+    return {
+      success: false,
+      deliveryFailed: true,
+      deliveryStatus: "invalid_recipient",
+      error: "Unable to send the OTP because the account email address is missing or invalid.",
+    };
   }
 
   const now = new Date();
@@ -167,6 +265,8 @@ export const resendOTP = async (challengeId, user) => {
   // Generate new OTP, update hash and reset timer
   const rawOtp = generateSecureOTP();
   challenge.hashedOtp = hashOtp(rawOtp);
+  challenge.destination = resolvedEmail;
+  challenge.deliveryStatus = "pending";
   challenge.expiresAt = new Date(now.getTime() + OTP_EXPIRY_MS);
   challenge.lastSentAt = now;
   challenge.attempts = 0; // reset attempts for fresh code
@@ -175,7 +275,7 @@ export const resendOTP = async (challengeId, user) => {
   let dispatchResult = null;
   if (challenge.deliveryMethod === "email") {
     dispatchResult = await sendSecurityOtpEmail({
-      toEmail: user.email,
+      toEmail: resolvedEmail,
       otp: rawOtp,
       userName: user.name || user.channelname || "Subscriber",
       deviceName: challenge.deviceMetadata?.deviceName || "New Device",
@@ -189,22 +289,36 @@ export const resendOTP = async (challengeId, user) => {
   const isTestMode = process.env.NODE_ENV === "test";
 
   if (!dispatchResult || !dispatchResult.success) {
+    const deliveryStatus = dispatchResult?.status || "failed";
+    const isNotConfigured = deliveryStatus === "not_configured";
+    console.warn(
+      `[OTP] Resend OTP failed for user=${user._id} destination=${maskEmail(resolvedEmail)} status=${deliveryStatus}`
+    );
+    challenge.deliveryStatus = "failed";
     challenge.lastSentAt = new Date(0);
     await challenge.save();
     return {
       success: false,
       deliveryFailed: true,
-      error: "Unable to send the OTP right now. Please try again later.",
+      deliveryStatus,
+      errorCode: isNotConfigured ? "EMAIL_NOT_CONFIGURED" : "EMAIL_DELIVERY_FAILED",
+      error: isNotConfigured
+        ? "Email delivery is not configured for OTP verification right now."
+        : "Unable to send the OTP right now. Please try again later.",
     };
   }
+
+  challenge.deliveryStatus = "sent";
+  await challenge.save();
 
   return {
     success: true,
     challengeId,
-    maskedDestination: maskEmail(user.email),
+    maskedDestination: maskEmail(resolvedEmail),
     expiresAt: challenge.expiresAt,
     cooldownSeconds: 60,
     emailSent: true,
+    deliveryStatus: "sent",
     ...(isTestMode ? { _testOtp: rawOtp } : {}),
   };
 };

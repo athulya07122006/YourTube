@@ -30,14 +30,35 @@ export const getSanitizedFromAddress = () => {
   return rawFrom || "YourTube <no-reply@yourtube.com>";
 };
 
+const stripSurroundingQuotes = (value = "") => {
+  const trimmed = String(value || "").trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+};
+
+const maskEmailForLog = (email = "") => {
+  const trimmed = String(email || "").trim().toLowerCase();
+  const [local, domain] = trimmed.split("@");
+  if (!local || !domain) return "[invalid-email]";
+  const prefix = local.slice(0, Math.min(2, local.length));
+  return `${prefix}***@${domain}`;
+};
+
 /**
  * Extracts a bare email address from either "Name <email>" or "email".
+ * Safely strips surrounding quotes commonly added in deployment dashboards.
  */
 const extractBareEmail = (value = "") => {
-  const trimmed = String(value || "").trim();
-  if (!trimmed) return "";
-  const match = trimmed.match(/<([^>]+)>/);
-  const candidate = match ? match[1].trim() : trimmed;
+  const unquoted = stripSurroundingQuotes(value);
+  if (!unquoted) return "";
+  const match = unquoted.match(/<([^>]+)>/);
+  const candidate = stripSurroundingQuotes(match ? match[1] : unquoted);
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate) ? candidate : "";
 };
 
@@ -45,7 +66,7 @@ const extractBareEmail = (value = "") => {
  * Checks whether Brevo Transactional Email API key is configured.
  */
 export const isBrevoConfigured = () => {
-  return Boolean(process.env.BREVO_API_KEY && process.env.BREVO_API_KEY.trim());
+  return Boolean(stripSurroundingQuotes(process.env.BREVO_API_KEY));
 };
 
 /**
@@ -58,7 +79,7 @@ export const getBrevoSender = () => {
     extractBareEmail(process.env.EMAIL_FROM) ||
     extractBareEmail(process.env.SMTP_USER);
 
-  const rawName = process.env.BREVO_FROM_NAME ? process.env.BREVO_FROM_NAME.trim() : "";
+  const rawName = stripSurroundingQuotes(process.env.BREVO_FROM_NAME);
   const name = rawName || "YourTube";
 
   return { email, name };
@@ -137,7 +158,7 @@ export const isEmailConfigured = () => {
  * Dispatches transactional email over HTTPS via Brevo Transactional Email API v3.
  */
 export const sendViaBrevo = async ({ to, subject, html, text, attachments = [] }) => {
-  const apiKey = process.env.BREVO_API_KEY ? process.env.BREVO_API_KEY.trim() : "";
+  const apiKey = stripSurroundingQuotes(process.env.BREVO_API_KEY);
   if (!apiKey) {
     return {
       success: false,
@@ -161,7 +182,18 @@ export const sendViaBrevo = async ({ to, subject, html, text, attachments = [] }
 
   const recipients = (Array.isArray(to) ? to : [to])
     .filter(Boolean)
-    .map((entry) => (typeof entry === "string" ? { email: entry.trim() } : entry));
+    .map((entry) => {
+      if (typeof entry === "string") {
+        const cleanEmail = extractBareEmail(entry);
+        return cleanEmail ? { email: cleanEmail } : null;
+      }
+      if (entry && typeof entry.email === "string") {
+        const cleanEmail = extractBareEmail(entry.email);
+        return cleanEmail ? { ...entry, email: cleanEmail } : null;
+      }
+      return null;
+    })
+    .filter(Boolean);
 
   if (recipients.length === 0) {
     return {
@@ -807,12 +839,26 @@ export const sendSecurityOtpEmail = async ({
   country = "India",
   expiryMinutes = 5,
 }) => {
+  const normalizedRecipient = extractBareEmail(toEmail);
   try {
-    if (!isEmailConfigured() && process.env.NODE_ENV !== "test") {
+    if (!normalizedRecipient) {
       return {
         success: false,
+        configured: isEmailConfigured(),
+        status: "invalid_recipient",
+        error: "Valid recipient email address is required.",
+      };
+    }
+
+    if (!isEmailConfigured() && process.env.NODE_ENV !== "test") {
+      const brevoKeySet = isBrevoConfigured();
+      return {
+        success: false,
+        configured: false,
         status: "not_configured",
-        error: "Email provider is not configured.",
+        error: brevoKeySet
+          ? "BREVO_FROM_EMAIL is missing or invalid."
+          : "Email provider is not configured (set BREVO_API_KEY and BREVO_FROM_EMAIL).",
       };
     }
 
@@ -889,7 +935,7 @@ export const sendSecurityOtpEmail = async ({
     `;
 
     const dispatchResult = await dispatchTransactionalEmail({
-      to: toEmail,
+      to: normalizedRecipient,
       subject: `YourTube Security: ${otp} is your verification code`,
       html: htmlBody,
     });
@@ -897,24 +943,33 @@ export const sendSecurityOtpEmail = async ({
     if (!dispatchResult.success) {
       return {
         success: false,
+        configured: dispatchResult.configured !== false,
         status: dispatchResult.status || "failed",
+        statusCode: dispatchResult.statusCode,
         error: dispatchResult.error || "Failed to send OTP email.",
+        recipientEmail: normalizedRecipient,
       };
     }
 
-    console.log(`[Mailer] ✅ Security OTP email accepted by provider for ${toEmail}. Message ID: ${dispatchResult.messageId}`);
+    console.log(
+      `[Mailer] ✅ Security OTP email accepted by provider for ${maskEmailForLog(normalizedRecipient)}. Message ID: ${dispatchResult.messageId}`
+    );
 
     return {
       success: true,
       messageId: dispatchResult.messageId,
       response: dispatchResult.providerResponse,
-      recipientEmail: toEmail,
+      recipientEmail: normalizedRecipient,
       provider: dispatchResult.provider,
     };
   } catch (error) {
-    console.error(`[Mailer] ❌ Error sending security OTP email to ${toEmail}:`, error.message);
+    console.error(
+      `[Mailer] ❌ Error sending security OTP email to ${maskEmailForLog(normalizedRecipient || toEmail)}:`,
+      error.message
+    );
     return {
       success: false,
+      status: "failed",
       error: error.message,
     };
   }

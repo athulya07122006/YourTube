@@ -28,6 +28,7 @@ import {
   createAndSendOTPChallenge,
   resendOTP,
 } from "../services/otpService.js";
+import { trustDeviceForUser } from "./fixtures/trustedDeviceFixture.js";
 
 async function runThemeAndSecurityTests() {
   console.log("==================================================");
@@ -104,11 +105,16 @@ async function runThemeAndSecurityTests() {
     // PART B: THEME API ENDPOINTS (GET & PATCH /user/theme)
     // -------------------------------------------------------------
     console.log("👉 [3/6] Testing Theme API Endpoints (/user/theme)...");
+    const themeDeviceId = "theme_preverified_device_001";
+    await trustDeviceForUser(testUser._id, themeDeviceId, { city: "Kochi", state: "Kerala" });
 
     // 1. GET /user/theme
     const getThemeRes = await request(app)
       .get("/user/theme")
-      .set("Authorization", `Bearer test-token-${testUser.email}`);
+      .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", themeDeviceId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala");
     assert.strictEqual(getThemeRes.status, 200);
     assert.strictEqual(getThemeRes.body.themePreference, "auto");
     assert(getThemeRes.body.serverTimeIST, "Must return serverTimeIST string");
@@ -117,6 +123,9 @@ async function runThemeAndSecurityTests() {
     const patchDarkRes = await request(app)
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", themeDeviceId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala")
       .send({ themePreference: "dark" });
     assert.strictEqual(patchDarkRes.status, 200);
     assert.strictEqual(patchDarkRes.body.themePreference, "dark");
@@ -126,6 +135,9 @@ async function runThemeAndSecurityTests() {
     const patchLightRes = await request(app)
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", themeDeviceId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala")
       .send({ themePreference: "light" });
     assert.strictEqual(patchLightRes.status, 200);
     assert.strictEqual(patchLightRes.body.themePreference, "light");
@@ -139,6 +151,9 @@ async function runThemeAndSecurityTests() {
     const invalidPrefRes = await request(app)
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", themeDeviceId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala")
       .send({ themePreference: "invalid-blue-theme" });
     assert.strictEqual(invalidPrefRes.status, 400);
 
@@ -146,7 +161,13 @@ async function runThemeAndSecurityTests() {
     await request(app)
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", themeDeviceId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala")
       .send({ themePreference: "auto" });
+
+    // Clean up temporary Part B trusted device before testing cold Adaptive Login Security in Part C
+    await TrustedDevice.deleteMany({ user: testUser._id });
 
     console.log("   ✅ Theme API (GET & PATCH /user/theme) verified with MongoDB persistence.\n");
 
@@ -330,7 +351,10 @@ async function runThemeAndSecurityTests() {
     // 1. GET /user/devices returns user's devices
     const listDevRes = await request(app)
       .get("/user/devices")
-      .set("Authorization", `Bearer test-token-${testUser.email}`);
+      .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", deviceAId)
+      .set("x-test-city", "Mumbai")
+      .set("x-test-state", "Maharashtra");
     assert.strictEqual(listDevRes.status, 200);
     assert(Array.isArray(listDevRes.body.devices));
     assert(listDevRes.body.devices.length >= 1);
@@ -338,15 +362,23 @@ async function runThemeAndSecurityTests() {
     const deviceToRevoke = listDevRes.body.devices[0];
 
     // 2. Unauthorized user cannot revoke another user's device
+    const otherUserDevId = "other_user_trusted_device_001";
+    await trustDeviceForUser(otherUser._id, otherUserDevId, { city: "Kochi", state: "Kerala" });
     const unauthRevokeRes = await request(app)
       .delete(`/user/devices/${deviceToRevoke._id}`)
-      .set("Authorization", `Bearer test-token-${otherUser.email}`);
+      .set("Authorization", `Bearer test-token-${otherUser.email}`)
+      .set("x-device-id", otherUserDevId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala");
     assert.strictEqual(unauthRevokeRes.status, 403, "Cannot revoke another user's device");
 
     // 3. Authorized owner revokes device
     const revokeRes = await request(app)
       .delete(`/user/devices/${deviceToRevoke._id}`)
-      .set("Authorization", `Bearer test-token-${testUser.email}`);
+      .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", deviceAId)
+      .set("x-test-city", "Mumbai")
+      .set("x-test-state", "Maharashtra");
     assert.strictEqual(revokeRes.status, 200);
     assert.strictEqual(revokeRes.body.success, true);
 
@@ -362,10 +394,15 @@ async function runThemeAndSecurityTests() {
     assert.strictEqual(checkRevokedRes.body.status, "otp_required", "Revoked device must require OTP again");
     assert(checkRevokedRes.body.reason.includes("revoked"));
 
-    // 5. GET /user/login-history returns audit records
+    // 5. GET /user/login-history returns audit records (via another trusted device for testUser)
+    const auditViewerDeviceId = "audit_viewer_trusted_device_001";
+    await trustDeviceForUser(testUser._id, auditViewerDeviceId, { city: "Kochi", state: "Kerala" });
     const histRes = await request(app)
       .get("/user/login-history")
-      .set("Authorization", `Bearer test-token-${testUser.email}`);
+      .set("Authorization", `Bearer test-token-${testUser.email}`)
+      .set("x-device-id", auditViewerDeviceId)
+      .set("x-test-city", "Kochi")
+      .set("x-test-state", "Kerala");
     assert.strictEqual(histRes.status, 200);
     assert(Array.isArray(histRes.body.history));
     assert(histRes.body.history.length >= 2);
