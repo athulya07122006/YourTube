@@ -18,7 +18,7 @@ import { useSidebar } from "@/lib/SidebarContext";
 
 const Header = () => {
   const { user, logout, handlegooglesignin } = useUser();
-  const { toggleDrawer } = useSidebar();
+  const { toggleDrawer, isSidebarOpen } = useSidebar();
   const [searchQuery, setSearchQuery] = useState("");
   const [isMobileSearchOpen, setIsMobileSearchOpen] = useState(false);
   const [isdialogeopen, setisdialogeopen] = useState(false);
@@ -94,10 +94,12 @@ const Header = () => {
     <header className="flex items-center justify-between px-3 sm:px-4 py-2 bg-background border-b border-border text-foreground sticky top-0 z-40">
       <div className="flex items-center gap-2 sm:gap-4 flex-shrink-0">
         <Button
+          type="button"
           variant="ghost"
           size="icon"
           onClick={toggleDrawer}
           aria-label="Toggle navigation menu"
+          aria-expanded={isSidebarOpen}
           className="rounded-full"
         >
           <Menu className="w-6 h-6" />

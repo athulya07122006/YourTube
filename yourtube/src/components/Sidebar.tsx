@@ -23,7 +23,7 @@ import { useSidebar } from "@/lib/SidebarContext";
 
 const Sidebar = () => {
   const { user } = useUser();
-  const { isDrawerOpen, closeDrawer, isWatchRoute } = useSidebar();
+  const { isDrawerOpen, isDesktopOpen, closeDrawer, isWatchRoute } = useSidebar();
   const [isdialogeopen, setisdialogeopen] = useState(false);
 
   const renderNavLinks = (onItemClick?: () => void) => (
@@ -143,18 +143,21 @@ const Sidebar = () => {
 
   return (
     <>
-      {/* Desktop Persistent Sidebar (hidden on mobile, and hidden on watch/watch-party pages) */}
+      {/* Desktop Persistent Sidebar (hidden on mobile, and toggled cleanly via hamburger on desktop) */}
       <aside
+        aria-label="Sidebar navigation"
+        aria-hidden={isWatchRoute || !isDesktopOpen}
+        data-state={!isWatchRoute && isDesktopOpen ? "open" : "closed"}
         className={`${
-          isWatchRoute ? "hidden" : "hidden md:block"
+          !isWatchRoute && isDesktopOpen ? "hidden md:block" : "hidden"
         } w-64 bg-background border-r border-border min-h-[calc(100vh-3.5rem)] p-2 text-foreground flex-shrink-0 sticky top-14 self-start max-h-[calc(100vh-3.5rem)] overflow-y-auto`}
       >
         {renderNavLinks()}
       </aside>
 
-      {/* Mobile Navigation Drawer */}
+      {/* Mobile & Watch-Route Navigation Drawer */}
       {isDrawerOpen && (
-        <div className="fixed inset-0 z-50 md:hidden">
+        <div className={`fixed inset-0 z-50 ${isWatchRoute ? "" : "md:hidden"}`}>
           {/* Backdrop overlay */}
           <div
             className="fixed inset-0 bg-black/60 backdrop-blur-xs transition-opacity animate-in fade-in duration-200"

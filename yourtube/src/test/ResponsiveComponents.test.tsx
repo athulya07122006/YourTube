@@ -207,6 +207,110 @@ describe("Phase 1 Responsive Components - Header & Sidebar", () => {
       expect(screen.queryByPlaceholderText("Search YourTube")).not.toBeInTheDocument();
     });
   });
+
+  it("toggles mobile drawer closed -> open -> closed -> open repeatedly via hamburger button", async () => {
+    render(
+      <SidebarProvider>
+        <Header />
+        <Sidebar />
+      </SidebarProvider>
+    );
+
+    const hamburgerBtn = screen.getByRole("button", { name: /toggle navigation menu/i });
+    expect(screen.queryByLabelText("Close navigation menu")).not.toBeInTheDocument();
+
+    // Closed -> Open
+    fireEvent.click(hamburgerBtn);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Close navigation menu")).toBeInTheDocument();
+    });
+
+    // Open -> Closed
+    fireEvent.click(hamburgerBtn);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Close navigation menu")).not.toBeInTheDocument();
+    });
+
+    // Closed -> Open
+    fireEvent.click(hamburgerBtn);
+    await waitFor(() => {
+      expect(screen.getByLabelText("Close navigation menu")).toBeInTheDocument();
+    });
+
+    // Open -> Closed
+    fireEvent.click(hamburgerBtn);
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Close navigation menu")).not.toBeInTheDocument();
+    });
+  });
+
+  it("toggles desktop sidebar open -> closed -> open -> closed repeatedly and keeps navigation working", async () => {
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(min-width: 768px)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      render(
+        <SidebarProvider>
+          <Header />
+          <Sidebar />
+        </SidebarProvider>
+      );
+
+      const hamburgerBtn = screen.getByRole("button", { name: /toggle navigation menu/i });
+      const desktopSidebar = screen.getByLabelText("Sidebar navigation");
+
+      // Initially open on desktop, without triggering mobile overlay drawer
+      await waitFor(() => {
+        expect(hamburgerBtn).toHaveAttribute("aria-expanded", "true");
+      });
+      expect(desktopSidebar).toHaveAttribute("data-state", "open");
+      expect(desktopSidebar.className).toContain("md:block");
+      expect(screen.queryByLabelText("Close navigation menu")).not.toBeInTheDocument();
+
+      // Click 1: Open -> Closed
+      fireEvent.click(hamburgerBtn);
+      await waitFor(() => {
+        expect(hamburgerBtn).toHaveAttribute("aria-expanded", "false");
+      });
+      expect(desktopSidebar).toHaveAttribute("data-state", "closed");
+      expect(desktopSidebar).toHaveAttribute("aria-hidden", "true");
+      expect(desktopSidebar.className).not.toContain("md:block");
+      expect(desktopSidebar.className).toContain("hidden");
+
+      // Click 2: Closed -> Open
+      fireEvent.click(hamburgerBtn);
+      await waitFor(() => {
+        expect(hamburgerBtn).toHaveAttribute("aria-expanded", "true");
+      });
+      expect(desktopSidebar).toHaveAttribute("data-state", "open");
+      expect(desktopSidebar.className).toContain("md:block");
+
+      // Click 3: Open -> Closed
+      fireEvent.click(hamburgerBtn);
+      expect(desktopSidebar).toHaveAttribute("data-state", "closed");
+
+      // Click 4: Closed -> Open
+      fireEvent.click(hamburgerBtn);
+      expect(desktopSidebar).toHaveAttribute("data-state", "open");
+
+      // Navigation link inside desktop sidebar stays mounted & keeps desktop sidebar open
+      const studioBtn = within(desktopSidebar).getByRole("button", { name: /creator studio/i });
+      expect(studioBtn.closest("a")).toHaveAttribute("href", "/studio");
+      fireEvent.click(studioBtn);
+      expect(desktopSidebar).toHaveAttribute("data-state", "open");
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 });
 
 describe("Phase 1 Responsive Components - Mobile Watch Party Tabs", () => {
