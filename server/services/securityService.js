@@ -2,7 +2,7 @@ import crypto from "crypto";
 import TrustedDevice from "../Modals/TrustedDevice.js";
 
 const GEO_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
-const GEO_TIMEOUT_MS = 2500;
+const GEO_TIMEOUT_MS = 3500;
 const GEO_CACHE_MAX_ENTRIES = 2000;
 const geoCache = new Map();
 
@@ -195,6 +195,30 @@ export const resolveIpGeolocation = async (ip) => {
           : isValidGeoValue(secondary.country)
           ? secondary.country.trim()
           : "Unknown",
+      };
+    }
+  }
+
+  // Fallback free HTTPS provider: geojs.io (high availability on shared cloud NAT IPs)
+  if (!resolved) {
+    const tertiary = await fetchGeoJson(`https://get.geojs.io/v1/ip/geo/${encodeURIComponent(normalizedIp)}.json`);
+    if (tertiary && isValidGeoValue(tertiary.city) && isValidGeoValue(tertiary.region)) {
+      resolved = {
+        city: tertiary.city.trim(),
+        state: tertiary.region.trim(),
+        country: isValidGeoValue(tertiary.country) ? tertiary.country.trim() : "Unknown",
+      };
+    }
+  }
+
+  // Fallback free HTTPS provider: freeipapi.com
+  if (!resolved) {
+    const quaternary = await fetchGeoJson(`https://freeipapi.com/api/json/${encodeURIComponent(normalizedIp)}`);
+    if (quaternary && isValidGeoValue(quaternary.cityName) && isValidGeoValue(quaternary.regionName)) {
+      resolved = {
+        city: quaternary.cityName.trim(),
+        state: quaternary.regionName.trim(),
+        country: isValidGeoValue(quaternary.countryName) ? quaternary.countryName.trim() : "Unknown",
       };
     }
   }
@@ -416,6 +440,11 @@ export const evaluateLoginSecurity = async (user, req, options = {}) => {
   let isNewCity = false;
   let isNewState = false;
   let isLocationUnavailable = false;
+  const storedDeviceLocationVerified = Boolean(
+    isDeviceTrusted &&
+      (matchingDevice?.locationVerified ||
+        (isValidGeoValue(matchingDevice?.city) && isValidGeoValue(matchingDevice?.state)))
+  );
 
   if (hasValidLocation) {
     if (allUserTrustedDevices.length > 0) {
@@ -427,28 +456,28 @@ export const evaluateLoginSecurity = async (user, req, options = {}) => {
       }
     }
   } else {
-    // Geolocation is unavailable or invalid: NEVER treat "Unknown" as a trusted city/state match.
+    // Geolocation is temporarily unavailable or invalid: NEVER treat "Unknown" as a new trusted city/state match.
+    // Separate OTP device trust from GeoIP availability: if THIS exact OTP-trusted device at THIS exact IP
+    // has already been verified, preserve session continuity across temporary GeoIP provider outages/reloads.
+    // Unverified devices or requests arriving from a different IP still fail closed.
     const isLoopback = isPrivateOrLoopbackIp(location.ip);
     const hasExistingVerifiedLocations = knownCities.length > 0 || knownStates.length > 0;
     const sameIpAsTrustedDevice = Boolean(matchingDevice?.ip && matchingDevice.ip === location.ip);
-    const deviceVerifiedDuringGeoOutage = Boolean(
-      isDeviceTrusted &&
-        sameIpAsTrustedDevice &&
-        !isValidGeoValue(matchingDevice?.city) &&
-        !isValidGeoValue(matchingDevice?.state)
-    );
+    const trustedSameIpSession = Boolean(isDeviceTrusted && sameIpAsTrustedDevice);
 
-    if (!isLoopback && isLoginAttempt) {
-      // Fresh login from a public IP with unavailable geolocation cannot verify city/state -> require OTP
+    if (!isLoopback && !trustedSameIpSession && isLoginAttempt) {
+      // Fresh login from an untrusted device or unverified/different public IP cannot verify location -> require OTP
       isLocationUnavailable = true;
-    } else if (!deviceVerifiedDuringGeoOutage && (hasExistingVerifiedLocations || !sameIpAsTrustedDevice)) {
-      // Allow continuity ONLY when this exact device completed OTP during the GeoIP outage on the exact same IP.
-      // Otherwise reject when verified locations exist or IP changed while geolocation is unavailable.
+    } else if (!trustedSameIpSession && (hasExistingVerifiedLocations || !sameIpAsTrustedDevice)) {
+      // Different IP or untrusted device during a GeoIP outage must fail closed
       isLocationUnavailable = true;
     }
   }
 
   const requiresOtp = isNewDevice || isNewCity || isNewState || isLocationUnavailable;
+  const locationVerified = hasValidLocation
+    ? !isNewDevice && !isNewCity && !isNewState
+    : Boolean(storedDeviceLocationVerified && !isLocationUnavailable);
 
   let reason = null;
   if (matchingDevice?.isRevoked) {
@@ -472,6 +501,10 @@ export const evaluateLoginSecurity = async (user, req, options = {}) => {
     isNewCity,
     isNewState,
     isLocationUnavailable,
+    otpVerified: isDeviceTrusted,
+    locationVerified,
+    locationAvailable: hasValidLocation,
+    matchingDeviceId: matchingDevice?._id || null,
     deviceId,
     isNewGeneratedId,
     hashedDeviceId,

@@ -2,6 +2,7 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 import request from "supertest";
 import assert from "assert";
 import http from "node:http";
+import crypto from "crypto";
 import { io as ClientIO } from "socket.io-client";
 
 process.env.NODE_ENV = "test";
@@ -15,6 +16,7 @@ import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
 import TrustedDevice from "../Modals/TrustedDevice.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
+import Video from "../Modals/video.js";
 import { hashOtp } from "../services/otpService.js";
 import {
   clearGeoCache,
@@ -124,6 +126,22 @@ async function runSecurityEnforcementSuite() {
             ok: true,
             status: 201,
             json: async () => ({ messageId: "<sec-otp-msg@brevo>" }),
+          };
+        }
+        if (opts.geojsOnly) {
+          if (strUrl.includes("get.geojs.io")) {
+            return {
+              ok: true,
+              status: 200,
+              headers: { get: () => "application/json" },
+              json: async () => ({ city: "Kochi", region: "Kerala", country: "India" }),
+            };
+          }
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: () => "application/json" },
+            json: async () => ({ error: true, reason: "RateLimited" }),
           };
         }
         if (opts.failGeo) {
@@ -810,8 +828,193 @@ async function runSecurityEnforcementSuite() {
 
     console.log("   ✅ Socket.IO email-first resolution & stale/colliding UID isolation verified.\n");
 
+    // ------------------------------------------------------------------
+    // 12. Global Location-Verification Persistence Across Outages,
+    //     Subscriptions, Razorpay & Watch Party (+ Fallback Providers)
+    // ------------------------------------------------------------------
+    console.log("👉 [12/12] Testing verified location continuity across GeoIP outages, Subscriptions, Razorpay & Watch Party...");
+
+    clearGeoCache();
+    installGeoAndBrevoFetch();
+    await TrustedDevice.deleteMany({ user: user._id });
+    await OTPChallenge.updateMany({ user: user._id }, { $set: { isUsed: true } });
+
+    const verifiedDeviceId = "verified-location-device-prod-01";
+
+    // 1. Fresh sign-in from Kochi, Kerala -> OTP required -> Verify OTP
+    const initialCheck = await request(app)
+      .post("/auth/login-security/check")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({});
+    assert.strictEqual(initialCheck.status, 200);
+    assert.strictEqual(initialCheck.body.status, "otp_required");
+
+    const initialVerify = await request(app)
+      .post("/auth/otp/verify")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .send({ challengeId: initialCheck.body.challengeId, otp: initialCheck.body._testOtp });
+    assert.strictEqual(initialVerify.status, 200);
+    assert.strictEqual(initialVerify.body.otpVerified, true);
+    assert.strictEqual(initialVerify.body.locationVerified, true);
+    assert.strictEqual(initialVerify.body.user.locationVerified, true);
+
+    const savedVerifiedDev = await TrustedDevice.findOne({
+      user: user._id,
+      hashedDeviceId: hashDeviceId(verifiedDeviceId),
+    });
+    assert.strictEqual(savedVerifiedDev.otpVerified, true);
+    assert.strictEqual(savedVerifiedDev.locationVerified, true);
+
+    // 2. Simulate Render shared-IP GeoIP outage (all external GeoIP providers fail after OTP)
+    clearGeoCache();
+    installGeoAndBrevoFetch({ failGeo: true });
+
+    // Page refresh (/auth/login-security/check) must stay allowed on same verified device & IP
+    const refreshCheckDuringOutage = await request(app)
+      .post("/auth/login-security/check")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({});
+    assert.strictEqual(refreshCheckDuringOutage.status, 200);
+    assert.strictEqual(
+      refreshCheckDuringOutage.body.status,
+      "allowed",
+      "Verified device on same IP must not ask for repeated OTP during transient GeoIP outage"
+    );
+    assert.strictEqual(refreshCheckDuringOutage.body.otpVerified, true);
+    assert.strictEqual(refreshCheckDuringOutage.body.locationVerified, true);
+
+    // Subscription eligibility check
+    const subDuringOutage = await request(app)
+      .get("/subscription/me")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10");
+    assert.strictEqual(subDuringOutage.status, 200, "Subscription status must load during GeoIP outage");
+
+    // Higher-tier Razorpay order creation & test-mode payment verification
+    const goldOrderDuringOutage = await request(app)
+      .post("/payment/create-order")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({ planId: "gold" });
+    assert.strictEqual(
+      goldOrderDuringOutage.status,
+      200,
+      "Higher-tier Razorpay order creation must succeed for verified user during GeoIP outage"
+    );
+    assert(goldOrderDuringOutage.body.orderId);
+
+    const razorpayPaymentId = "pay_location_continuity_gold_001";
+    const validSignature = crypto
+      .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${goldOrderDuringOutage.body.orderId}|${razorpayPaymentId}`)
+      .digest("hex");
+
+    const verifyGoldPayment = await request(app)
+      .post("/payment/verify")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({
+        razorpay_order_id: goldOrderDuringOutage.body.orderId,
+        razorpay_payment_id: razorpayPaymentId,
+        razorpay_signature: validSignature,
+      });
+    assert.strictEqual(verifyGoldPayment.status, 200, "Razorpay verification must succeed cleanly");
+    assert.strictEqual(verifyGoldPayment.body.success, true);
+
+    const upgradedUser = await User.findById(user._id);
+    assert.strictEqual(upgradedUser.plan, "gold", "User plan must upgrade to gold only after payment verification");
+
+    // Watch Party creation, lookup, joining & Socket.IO during outage
+    const testPartyVideo = await Video.create({
+      videotitle: "Outage Continuity Watch Party Video",
+      filename: "outage-party.mp4",
+      filetype: "video/mp4",
+      filepath: "uploads/outage-party.mp4",
+      filesize: "10MB",
+      videochanel: "SecChannel",
+      uploader: user._id,
+    });
+
+    const createPartyRes = await request(app)
+      .post("/watch-party/create")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({ videoId: testPartyVideo._id.toString() });
+    assert.strictEqual(createPartyRes.status, 201, "Watch Party creation must succeed for verified user");
+    const createdPartyId = createPartyRes.body.party.partyId;
+
+    const getPartyRes = await request(app)
+      .get(`/watch-party/${createdPartyId}`)
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10");
+    assert.strictEqual(getPartyRes.status, 200, "Watch Party retrieval must succeed");
+
+    // Core video/comment/like/history endpoints remain functional
+    const commentRes = await request(app)
+      .post("/comment/postcomment")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({
+        videoid: testPartyVideo._id.toString(),
+        commentbody: "Great stream quality!",
+      });
+    assert.strictEqual(commentRes.status, 200, "Commenting must work for verified user");
+
+    // 3. Test 3rd GeoIP provider fallback (geojs.io) when ipwho.is & ipapi.co rate-limit on new same-city IP
+    clearGeoCache();
+    installGeoAndBrevoFetch({ geojsOnly: true });
+    const geojsSameCityCheck = await request(app)
+      .post("/auth/login-security/check")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.88")
+      .send({});
+    assert.strictEqual(geojsSameCityCheck.status, 200);
+    assert.strictEqual(
+      geojsSameCityCheck.body.status,
+      "allowed",
+      "geojs.io fallback must resolve same-city IP cleanly when ipwho.is and ipapi.co are rate-limited"
+    );
+
+    const refreshedDevRecord = await TrustedDevice.findById(savedVerifiedDev._id);
+    assert.strictEqual(refreshedDevRecord.ip, "203.0.113.88", "Allowed check must keep verified IP fresh");
+
+    // 4. Genuine security boundaries remain intact: unverified device OR genuinely new city still blocked
+    clearGeoCache();
+    installGeoAndBrevoFetch();
+    const unverifiedDeviceAttempt = await request(app)
+      .post("/payment/create-order")
+      .set("Authorization", userToken)
+      .set("x-device-id", "unverified-random-device-xyz")
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({ planId: "silver" });
+    assert.strictEqual(unverifiedDeviceAttempt.status, 403, "Unverified device must still be blocked from payment");
+    assert.strictEqual(unverifiedDeviceAttempt.body.requiresOtp, true);
+
+    const newCityAttempt = await request(app)
+      .post("/watch-party/create")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "198.51.100.20") // Mumbai, Maharashtra
+      .send({ videoId: testPartyVideo._id.toString() });
+    assert.strictEqual(newCityAttempt.status, 403, "Genuinely new city must still require OTP verification");
+    assert.strictEqual(newCityAttempt.body.requiresOtp, true);
+
+    console.log("   ✅ Verified location persistence, GeoIP fallback, Subscriptions, Razorpay & Watch Party verified.\n");
+
     console.log("=======================================================================");
-    console.log(" 🎉 ALL 11 SECURITY ENFORCEMENT & GEOLOCATION SUITES PASSED 100%!      ");
+    console.log(" 🎉 ALL 12 SECURITY ENFORCEMENT & GEOLOCATION SUITES PASSED 100%!      ");
     console.log("=======================================================================");
   } finally {
     global.fetch = originalFetch;

@@ -30,11 +30,18 @@ axiosInstance.interceptors.request.use(
         }
       }
 
-      if (typeof window !== "undefined" && auth?.currentUser) {
-        const token = await auth.currentUser.getIdToken();
-        if (token) {
-          config.headers.Authorization = `Bearer ${token}`;
-          localStorage.setItem("yourtube_token", token);
+      if (typeof window !== "undefined") {
+        if (auth?.currentUser) {
+          const token = await auth.currentUser.getIdToken();
+          if (token) {
+            config.headers.Authorization = `Bearer ${token}`;
+            localStorage.setItem("yourtube_token", token);
+          }
+        } else if (!config.headers.Authorization) {
+          const cachedToken = localStorage.getItem("yourtube_token");
+          if (cachedToken) {
+            config.headers.Authorization = `Bearer ${cachedToken}`;
+          }
         }
       }
     } catch (error) {

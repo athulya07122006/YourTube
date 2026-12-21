@@ -8,6 +8,7 @@ import {
   evaluateLoginSecurity,
   hashDeviceId,
   getApproximateLocation,
+  isValidGeoValue,
   parseUserAgent,
 } from "../services/securityService.js";
 import {
@@ -49,10 +50,24 @@ export const checkLoginSecurity = async (req, res) => {
     setDeviceCookie(res, assessment.deviceId);
 
     if (assessment.status === "allowed") {
-      // Update lastLoginAt on recognized trusted device
+      // Update lastLoginAt and sync verified IP/location metadata when GeoIP resolved cleanly
+      const deviceUpdate = {
+        lastLoginAt: new Date(),
+        otpVerified: true,
+        ...(assessment.deviceMetadata?.ip ? { ip: assessment.deviceMetadata.ip } : {}),
+        ...(assessment.locationAvailable
+          ? {
+              city: assessment.deviceMetadata.city,
+              state: assessment.deviceMetadata.state,
+              country: assessment.deviceMetadata.country,
+              locationVerified: true,
+              locationVerifiedAt: new Date(),
+            }
+          : {}),
+      };
       await TrustedDevice.updateOne(
         { user: req.user._id, hashedDeviceId: assessment.hashedDeviceId },
-        { $set: { lastLoginAt: new Date() } }
+        { $set: deviceUpdate }
       );
 
       // Audit login history
@@ -76,12 +91,28 @@ export const checkLoginSecurity = async (req, res) => {
         status: "allowed",
         message: "Login recognized and permitted.",
         deviceId: assessment.deviceId,
+        otpVerified: true,
+        locationVerified: Boolean(assessment.locationVerified),
+        securityVerification: {
+          deviceTrusted: true,
+          otpVerified: true,
+          locationVerified: Boolean(assessment.locationVerified),
+          city: assessment.deviceMetadata?.city || "Unknown",
+          state: assessment.deviceMetadata?.state || "Unknown",
+        },
         themeState,
         user: {
           _id: req.user._id,
           email: req.user.email,
           name: req.user.name,
+          channelname: req.user.channelname,
+          image: req.user.image,
           plan: req.user.plan,
+          planStartedAt: req.user.planStartedAt || null,
+          planExpiresAt: req.user.planExpiresAt || null,
+          isModerator: Boolean(req.user.isModerator),
+          role: req.user.role || "user",
+          locationVerified: Boolean(assessment.locationVerified),
           themePreference: req.user.themePreference || "auto",
           resolvedTheme: themeState.resolvedTheme,
         },
@@ -310,8 +341,10 @@ export const verifyOtp = async (req, res) => {
     const meta = verificationResult.deviceMetadata || challenge.deviceMetadata || {};
     const effectiveDeviceId = meta.deviceId || crypto.randomUUID();
     const hashedDeviceId = meta.hashedDeviceId || hashDeviceId(effectiveDeviceId);
+    const hasVerifiedLocation = Boolean(isValidGeoValue(meta.city) && isValidGeoValue(meta.state));
+    const verifiedAt = new Date();
 
-    // Add or update TrustedDevice for this user
+    // Add or update TrustedDevice for this user (keeping OTP trust & location verification distinct)
     let trustedDevice = await TrustedDevice.findOne({
       user: targetUser._id,
       hashedDeviceId,
@@ -319,12 +352,16 @@ export const verifyOtp = async (req, res) => {
 
     if (trustedDevice) {
       trustedDevice.isTrusted = true;
+      trustedDevice.otpVerified = true;
+      trustedDevice.otpVerifiedAt = verifiedAt;
       trustedDevice.isRevoked = false;
       trustedDevice.revokedAt = null;
-      trustedDevice.lastLoginAt = new Date();
+      trustedDevice.lastLoginAt = verifiedAt;
       trustedDevice.city = meta.city || trustedDevice.city;
       trustedDevice.state = meta.state || trustedDevice.state;
       trustedDevice.ip = meta.ip || trustedDevice.ip;
+      trustedDevice.locationVerified = hasVerifiedLocation;
+      trustedDevice.locationVerifiedAt = hasVerifiedLocation ? verifiedAt : null;
       await trustedDevice.save();
     } else {
       trustedDevice = await TrustedDevice.create({
@@ -337,9 +374,13 @@ export const verifyOtp = async (req, res) => {
         city: meta.city || null,
         state: meta.state || null,
         country: meta.country || "India",
+        otpVerified: true,
+        otpVerifiedAt: verifiedAt,
+        locationVerified: hasVerifiedLocation,
+        locationVerifiedAt: hasVerifiedLocation ? verifiedAt : null,
         isTrusted: true,
         isRevoked: false,
-        lastLoginAt: new Date(),
+        lastLoginAt: verifiedAt,
       });
     }
 
@@ -367,12 +408,28 @@ export const verifyOtp = async (req, res) => {
       success: true,
       message: "Security verification successful. Device has been trusted.",
       deviceId: meta.deviceId || effectiveDeviceId,
+      otpVerified: true,
+      locationVerified: Boolean(trustedDevice.locationVerified),
+      securityVerification: {
+        deviceTrusted: true,
+        otpVerified: true,
+        locationVerified: Boolean(trustedDevice.locationVerified),
+        city: trustedDevice.city || "Unknown",
+        state: trustedDevice.state || "Unknown",
+      },
       themeState,
       user: {
         _id: targetUser._id,
         email: targetUser.email,
         name: targetUser.name,
+        channelname: targetUser.channelname,
+        image: targetUser.image,
         plan: targetUser.plan,
+        planStartedAt: targetUser.planStartedAt || null,
+        planExpiresAt: targetUser.planExpiresAt || null,
+        isModerator: Boolean(targetUser.isModerator),
+        role: targetUser.role || "user",
+        locationVerified: Boolean(trustedDevice.locationVerified),
         themePreference: targetUser.themePreference || "auto",
         resolvedTheme: themeState.resolvedTheme,
       },

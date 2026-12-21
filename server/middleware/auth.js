@@ -1,6 +1,7 @@
 import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
+import TrustedDevice from "../Modals/TrustedDevice.js";
 import { evaluateLoginSecurity, hashDeviceId } from "../services/securityService.js";
 
 const isUserConfiguredAsModerator = (email) => {
@@ -64,6 +65,32 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
       isNewState: assessment.isNewState,
       isLocationUnavailable: assessment.isLocationUnavailable,
     };
+  }
+
+  // Keep verified IP and location metadata fresh when a trusted session passes a verified GeoIP lookup
+  if (assessment.matchingDeviceId && assessment.locationAvailable) {
+    const verifiedIp = assessment.deviceMetadata?.ip || null;
+    await TrustedDevice.updateOne(
+      {
+        _id: assessment.matchingDeviceId,
+        $or: [
+          { locationVerified: { $ne: true } },
+          { otpVerified: { $ne: true } },
+          ...(verifiedIp ? [{ ip: { $ne: verifiedIp } }] : []),
+        ],
+      },
+      {
+        $set: {
+          otpVerified: true,
+          locationVerified: true,
+          locationVerifiedAt: new Date(),
+          ...(verifiedIp ? { ip: verifiedIp } : {}),
+          city: assessment.deviceMetadata.city,
+          state: assessment.deviceMetadata.state,
+          country: assessment.deviceMetadata.country,
+        },
+      }
+    );
   }
 
   return { allowed: true, assessment };

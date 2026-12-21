@@ -58,14 +58,16 @@ describe("Production Recovery Regression Tests", () => {
     });
   });
 
-  it("attaches x-device-id header in axiosInstance when stored in localStorage", async () => {
+  it("attaches x-device-id and cached yourtube_token fallback before auth.currentUser hydrates", async () => {
     localStorage.setItem("yourtube_device_id", "device-xyz-987");
+    localStorage.setItem("yourtube_token", "cached-firebase-jwt-987");
 
     const handlers = (axiosInstance.interceptors.request as any).handlers;
     const fulfilled = handlers[handlers.length - 1].fulfilled;
     const config = await fulfilled({ headers: {} });
 
     expect(config.headers["x-device-id"]).toBe("device-xyz-987");
+    expect(config.headers.Authorization).toBe("Bearer cached-firebase-jwt-987");
   });
 
   it("deduplicates concurrent signInWithPopup and onAuthStateChanged requests", async () => {

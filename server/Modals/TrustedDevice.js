@@ -43,6 +43,22 @@ const trustedDeviceSchema = new mongoose.Schema(
       type: String,
       default: "India",
     },
+    otpVerified: {
+      type: Boolean,
+      default: false,
+    },
+    otpVerifiedAt: {
+      type: Date,
+      default: null,
+    },
+    locationVerified: {
+      type: Boolean,
+      default: false,
+    },
+    locationVerifiedAt: {
+      type: Date,
+      default: null,
+    },
     isTrusted: {
       type: Boolean,
       default: false,
