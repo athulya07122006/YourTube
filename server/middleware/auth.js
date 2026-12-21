@@ -46,6 +46,9 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
         : "Device verification required. Please complete OTP verification to access protected resources.",
       challengeId: pendingChallenge.challengeId,
       isExpired,
+      deviceTrusted: false,
+      otpVerified: false,
+      locationVerified: false,
     };
   }
 
@@ -64,6 +67,10 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
       isNewCity: assessment.isNewCity,
       isNewState: assessment.isNewState,
       isLocationUnavailable: assessment.isLocationUnavailable,
+      deviceTrusted: Boolean(assessment.deviceTrusted),
+      otpVerified: Boolean(assessment.otpVerified),
+      locationVerified: Boolean(assessment.locationVerified),
+      verificationState: assessment.verificationState,
     };
   }
 
@@ -93,7 +100,14 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
     );
   }
 
-  return { allowed: true, assessment };
+  return {
+    allowed: true,
+    assessment,
+    deviceTrusted: Boolean(assessment.deviceTrusted),
+    otpVerified: Boolean(assessment.otpVerified),
+    locationVerified: Boolean(assessment.locationVerified),
+    verificationState: assessment.verificationState,
+  };
 };
 
 /**
@@ -111,7 +125,9 @@ export const verifyAuth = async (req, res, next) => {
     const token = authHeader.split(" ")[1];
     const url = req.originalUrl || req.url || "";
     const isSecurityVerificationRoute =
-      url.includes("/login-security") || url.includes("/otp/");
+      url.includes("/login-security") ||
+      url.includes("/otp/") ||
+      url.includes("/verification-status");
 
     // Testing hook: in test environment ONLY, allow mock tokens for automated test suites
     if (process.env.NODE_ENV === "test" && token.startsWith("test-token-")) {
@@ -141,6 +157,9 @@ export const verifyAuth = async (req, res, next) => {
           return res.status(403).json({
             message: trust.reason,
             requiresOtp: true,
+            deviceTrusted: Boolean(trust.deviceTrusted),
+            otpVerified: Boolean(trust.otpVerified),
+            locationVerified: Boolean(trust.locationVerified),
             ...(trust.challengeId ? { challengeId: trust.challengeId } : {}),
             ...(trust.isExpired ? { isExpired: true } : {}),
           });
@@ -215,6 +234,9 @@ export const verifyAuth = async (req, res, next) => {
         return res.status(403).json({
           message: trust.reason,
           requiresOtp: true,
+          deviceTrusted: Boolean(trust.deviceTrusted),
+          otpVerified: Boolean(trust.otpVerified),
+          locationVerified: Boolean(trust.locationVerified),
           ...(trust.challengeId ? { challengeId: trust.challengeId } : {}),
           ...(trust.isExpired ? { isExpired: true } : {}),
         });

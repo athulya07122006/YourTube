@@ -52,4 +52,44 @@ axiosInstance.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
+// Refresh expired Firebase tokens once on 401 and surface verification-required events cleanly
+axiosInstance.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const originalConfig = error?.config;
+    const status = error?.response?.status;
+
+    if (
+      status === 401 &&
+      typeof window !== "undefined" &&
+      auth?.currentUser &&
+      originalConfig &&
+      !originalConfig._retriedAuth
+    ) {
+      try {
+        originalConfig._retriedAuth = true;
+        const freshToken = await auth.currentUser.getIdToken(true);
+        if (freshToken) {
+          localStorage.setItem("yourtube_token", freshToken);
+          originalConfig.headers = originalConfig.headers || {};
+          originalConfig.headers.Authorization = `Bearer ${freshToken}`;
+          return axiosInstance(originalConfig);
+        }
+      } catch (refreshError) {
+        console.warn("Failed to refresh Firebase ID token:", refreshError);
+      }
+    }
+
+    if (status === 403 && error?.response?.data?.requiresOtp && typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("yourtube:verification-required", {
+          detail: error.response.data,
+        })
+      );
+    }
+
+    return Promise.reject(error);
+  }
+);
+
 export default axiosInstance;

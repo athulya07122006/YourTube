@@ -30,6 +30,7 @@ const getReadableSignInError = (error) => {
 
 export const UserProvider = ({ children }) => {
   const [user, setUser] = useState(null);
+  const [verificationState, setVerificationState] = useState(null);
   const [loading, setLoading] = useState(true);
   const popupInFlightRef = useRef(false);
   const syncPromiseRef = useRef(null);
@@ -44,10 +45,12 @@ export const UserProvider = ({ children }) => {
 
   const logout = async () => {
     setUser(null);
+    setVerificationState(null);
     lastSyncedAuthRef.current = { uid: null, timestamp: 0 };
     if (typeof window !== "undefined") {
       localStorage.removeItem("user");
       localStorage.removeItem("yourtube_token");
+      sessionStorage.removeItem("otp_challenge");
     }
     try {
       if (auth) {
@@ -58,11 +61,27 @@ export const UserProvider = ({ children }) => {
     }
   };
 
-  const completeOtpVerification = (userData) => {
+  const completeOtpVerification = (userData, securityMeta = null) => {
     if (typeof window !== "undefined") {
       sessionStorage.removeItem("otp_challenge");
     }
-    login(userData);
+    const nextVerification = securityMeta || {
+      authenticated: true,
+      deviceTrusted: true,
+      otpVerified: userData?.otpVerified !== false,
+      locationVerified: Boolean(userData?.locationVerified),
+      requiresOtp: false,
+    };
+    setVerificationState(nextVerification);
+    login(
+      userData
+        ? {
+            ...userData,
+            otpVerified: userData?.otpVerified !== false,
+            locationVerified: Boolean(userData?.locationVerified ?? nextVerification.locationVerified),
+          }
+        : userData
+    );
   };
 
   const syncAuthenticatedUser = async (firebaseuser) => {
@@ -163,10 +182,24 @@ export const UserProvider = ({ children }) => {
 
     // Recognized device & location -> allow normal access
     const authenticatedUser = secCheck.data?.user || response.data?.result;
+    const nextVerification = secCheck.data?.securityVerification || {
+      authenticated: true,
+      deviceTrusted: true,
+      otpVerified: Boolean(secCheck.data?.otpVerified ?? true),
+      locationVerified: Boolean(
+        secCheck.data?.locationVerified ?? authenticatedUser?.locationVerified
+      ),
+      requiresOtp: false,
+    };
+    setVerificationState(nextVerification);
     if (authenticatedUser) {
-      login(authenticatedUser);
+      login({
+        ...authenticatedUser,
+        otpVerified: nextVerification.otpVerified,
+        locationVerified: nextVerification.locationVerified,
+      });
     }
-    return { status: "authenticated", user: authenticatedUser };
+    return { status: "authenticated", user: authenticatedUser, verificationState: nextVerification };
   };
 
   const runDedupedSync = (firebaseuser) => {
@@ -253,25 +286,70 @@ export const UserProvider = ({ children }) => {
     return () => unsubscribe();
   }, []);
 
+  const refreshVerificationStatus = async () => {
+    try {
+      const res = await axiosInstance.get("/auth/verification-status");
+      if (res.data) {
+        const nextVerification = res.data.securityVerification || {
+          authenticated: Boolean(res.data.authenticated),
+          deviceTrusted: Boolean(res.data.deviceTrusted),
+          otpVerified: Boolean(res.data.otpVerified),
+          locationVerified: Boolean(res.data.locationVerified),
+          requiresOtp: Boolean(res.data.requiresOtp),
+        };
+        setVerificationState(nextVerification);
+        if (res.data.user) {
+          setUser((prev) => {
+            const merged = { ...(prev || {}), ...res.data.user };
+            if (typeof window !== "undefined") {
+              localStorage.setItem("user", JSON.stringify(merged));
+            }
+            return merged;
+          });
+        }
+        return res.data;
+      }
+    } catch (e) {
+      console.error("refreshVerificationStatus error:", e);
+    }
+    return null;
+  };
+
   const refreshUser = async () => {
     try {
-      const res = await axiosInstance.get("/subscription/me");
-      if (res.data) {
+      const [subRes, verRes] = await Promise.allSettled([
+        axiosInstance.get("/subscription/me"),
+        axiosInstance.get("/auth/verification-status"),
+      ]);
+
+      const subData = subRes.status === "fulfilled" ? subRes.value.data : null;
+      const verData = verRes.status === "fulfilled" ? verRes.value.data : null;
+
+      if (verData?.securityVerification) {
+        setVerificationState(verData.securityVerification);
+      }
+
+      if (subData || verData?.user) {
         setUser((prev) => {
-          if (!prev) return prev;
+          if (!prev && !verData?.user) return prev;
           const updated = {
-            ...prev,
-            plan: res.data.plan,
-            effectivePlan: res.data.effectivePlan,
-            planStartedAt: res.data.planStartedAt,
-            planExpiresAt: res.data.planExpiresAt,
+            ...(prev || {}),
+            ...(verData?.user || {}),
+            ...(subData
+              ? {
+                  plan: subData.plan,
+                  effectivePlan: subData.effectivePlan,
+                  planStartedAt: subData.planStartedAt,
+                  planExpiresAt: subData.planExpiresAt,
+                }
+              : {}),
           };
           if (typeof window !== "undefined") {
             localStorage.setItem("user", JSON.stringify(updated));
           }
           return updated;
         });
-        return res.data;
+        return subData || verData;
       }
     } catch (e) {
       console.error("refreshUser error:", e);
@@ -283,11 +361,13 @@ export const UserProvider = ({ children }) => {
     {
       value: {
         user,
+        verificationState,
         loading,
         login,
         logout,
         handlegooglesignin,
         refreshUser,
+        refreshVerificationStatus,
         completeOtpVerification,
       },
     },

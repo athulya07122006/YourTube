@@ -54,7 +54,9 @@ export const checkLoginSecurity = async (req, res) => {
       const deviceUpdate = {
         lastLoginAt: new Date(),
         otpVerified: true,
-        ...(assessment.deviceMetadata?.ip ? { ip: assessment.deviceMetadata.ip } : {}),
+        ...(assessment.locationAvailable && assessment.deviceMetadata?.ip
+          ? { ip: assessment.deviceMetadata.ip }
+          : {}),
         ...(assessment.locationAvailable
           ? {
               city: assessment.deviceMetadata.city,
@@ -86,6 +88,8 @@ export const checkLoginSecurity = async (req, res) => {
       });
 
       const themeState = getThemeStateForUser(req.user);
+      const city = assessment.verificationState?.city || assessment.deviceMetadata?.city || "Unknown";
+      const state = assessment.verificationState?.state || assessment.deviceMetadata?.state || "Unknown";
 
       return res.status(200).json({
         status: "allowed",
@@ -97,8 +101,8 @@ export const checkLoginSecurity = async (req, res) => {
           deviceTrusted: true,
           otpVerified: true,
           locationVerified: Boolean(assessment.locationVerified),
-          city: assessment.deviceMetadata?.city || "Unknown",
-          state: assessment.deviceMetadata?.state || "Unknown",
+          city,
+          state,
         },
         themeState,
         user: {
@@ -112,6 +116,7 @@ export const checkLoginSecurity = async (req, res) => {
           planExpiresAt: req.user.planExpiresAt || null,
           isModerator: Boolean(req.user.isModerator),
           role: req.user.role || "user",
+          otpVerified: true,
           locationVerified: Boolean(assessment.locationVerified),
           themePreference: req.user.themePreference || "auto",
           resolvedTheme: themeState.resolvedTheme,
@@ -429,6 +434,7 @@ export const verifyOtp = async (req, res) => {
         planExpiresAt: targetUser.planExpiresAt || null,
         isModerator: Boolean(targetUser.isModerator),
         role: targetUser.role || "user",
+        otpVerified: true,
         locationVerified: Boolean(trustedDevice.locationVerified),
         themePreference: targetUser.themePreference || "auto",
         resolvedTheme: themeState.resolvedTheme,
@@ -437,6 +443,111 @@ export const verifyOtp = async (req, res) => {
   } catch (error) {
     console.error("verifyOtp error:", error);
     return res.status(500).json({ message: "Something went wrong. Please check your connection and try again." });
+  }
+};
+
+/**
+ * GET /auth/verification-status (verifyAuth - allowed for verification checks)
+ * Returns authoritative authentication, OTP, trusted device, and location verification state
+ * from the backend database without issuing a new OTP challenge or mutating trust.
+ */
+export const getVerificationStatus = async (req, res) => {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ message: "Authentication required." });
+    }
+
+    const deviceId = req?.headers?.["x-device-id"] || req?.cookies?.yourtube_device_id;
+    const hashedDeviceId = deviceId && String(deviceId).trim() ? hashDeviceId(deviceId) : null;
+
+    if (hashedDeviceId) {
+      const pendingChallenge = await OTPChallenge.findOne({
+        user: req.user._id,
+        "deviceMetadata.hashedDeviceId": hashedDeviceId,
+        isUsed: false,
+      }).sort({ createdAt: -1 });
+
+      if (pendingChallenge) {
+        const isExpired = new Date() > new Date(pendingChallenge.expiresAt);
+        return res.status(200).json({
+          authenticated: true,
+          deviceTrusted: false,
+          otpVerified: false,
+          locationVerified: false,
+          requiresOtp: true,
+          challengeId: pendingChallenge.challengeId,
+          isExpired,
+          reason: isExpired
+            ? "Your OTP has expired. Please request a new one."
+            : "Device verification required. Please complete OTP verification to access protected resources.",
+        });
+      }
+    }
+
+    const assessment = await evaluateLoginSecurity(req.user, req, {
+      requireExistingDeviceId: true,
+      isLoginAttempt: false,
+    });
+
+    if (assessment.status === "allowed" && assessment.matchingDeviceId && assessment.locationAvailable) {
+      const verifiedIp = assessment.deviceMetadata?.ip || null;
+      await TrustedDevice.updateOne(
+        { _id: assessment.matchingDeviceId },
+        {
+          $set: {
+            otpVerified: true,
+            locationVerified: true,
+            locationVerifiedAt: new Date(),
+            ...(verifiedIp ? { ip: verifiedIp } : {}),
+            city: assessment.deviceMetadata.city,
+            state: assessment.deviceMetadata.state,
+            country: assessment.deviceMetadata.country,
+          },
+        }
+      );
+    }
+
+    const themeState = getThemeStateForUser(req.user);
+
+    return res.status(200).json({
+      authenticated: true,
+      status: assessment.status,
+      deviceTrusted: Boolean(assessment.deviceTrusted),
+      otpVerified: Boolean(assessment.otpVerified),
+      locationVerified: Boolean(assessment.locationVerified),
+      locationAvailable: Boolean(assessment.locationAvailable),
+      requiresOtp: Boolean(assessment.requiresOtp),
+      reason: assessment.reason || null,
+      securityVerification: assessment.verificationState || {
+        authenticated: true,
+        deviceTrusted: Boolean(assessment.deviceTrusted),
+        otpVerified: Boolean(assessment.otpVerified),
+        locationVerified: Boolean(assessment.locationVerified),
+        locationAvailable: Boolean(assessment.locationAvailable),
+        requiresOtp: Boolean(assessment.requiresOtp),
+        city: assessment.deviceMetadata?.city || "Unknown",
+        state: assessment.deviceMetadata?.state || "Unknown",
+      },
+      user: {
+        _id: req.user._id,
+        email: req.user.email,
+        name: req.user.name,
+        channelname: req.user.channelname,
+        image: req.user.image,
+        plan: req.user.plan,
+        planStartedAt: req.user.planStartedAt || null,
+        planExpiresAt: req.user.planExpiresAt || null,
+        isModerator: Boolean(req.user.isModerator),
+        role: req.user.role || "user",
+        otpVerified: Boolean(assessment.otpVerified),
+        locationVerified: Boolean(assessment.locationVerified),
+        themePreference: req.user.themePreference || "auto",
+        resolvedTheme: themeState.resolvedTheme,
+      },
+    });
+  } catch (error) {
+    console.error("getVerificationStatus error:", error);
+    return res.status(500).json({ message: "Failed to check verification status." });
   }
 };
 

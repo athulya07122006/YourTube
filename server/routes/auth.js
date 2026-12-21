@@ -5,6 +5,7 @@ import { verifyAuth, optionalAuth } from "../middleware/auth.js";
 import { getTheme, updateTheme } from "../controllers/theme.js";
 import {
   checkLoginSecurity,
+  getVerificationStatus,
   sendOtp,
   verifyOtp,
   getUserDevices,
@@ -37,6 +38,7 @@ routes.patch("/theme", verifyAuth, updateTheme);
 
 // Login Security & OTP routes
 routes.post("/login-security/check", authLimiter, verifyAuth, checkLoginSecurity);
+routes.get("/verification-status", verifyAuth, getVerificationStatus);
 routes.post("/otp/send", otpLimiter, optionalAuth, sendOtp);
 routes.post("/otp/verify", otpLimiter, optionalAuth, verifyOtp);
 

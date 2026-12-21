@@ -453,4 +453,115 @@ describe("Production Recovery Regression Tests", () => {
     expect(actualFirebase.firebaseConfig.messagingSenderId).toBe("924509060523");
     expect(actualFirebase.firebaseConfig.appId).toBe("1:924509060523:web:b1d20dbbbfeab8d3bde6ee");
   });
+
+  it("synchronizes verificationState on OTP completion and refreshVerificationStatus", async () => {
+    const getSpy = vi.spyOn(axiosInstance, "get").mockImplementation(async (url: string) => {
+      if (url === "/auth/verification-status") {
+        return {
+          data: {
+            authenticated: true,
+            deviceTrusted: true,
+            otpVerified: true,
+            locationVerified: true,
+            requiresOtp: false,
+            securityVerification: {
+              authenticated: true,
+              deviceTrusted: true,
+              otpVerified: true,
+              locationVerified: true,
+              requiresOtp: false,
+              city: "Kochi",
+              state: "Kerala",
+            },
+            user: {
+              _id: "u_ver_1",
+              email: "verified.user@example.com",
+              name: "Verified User",
+              plan: "gold",
+              otpVerified: true,
+              locationVerified: true,
+            },
+          },
+        };
+      }
+      return { data: {} };
+    });
+
+    function VerificationHarness() {
+      const { completeOtpVerification, refreshVerificationStatus, verificationState, user } = useUser();
+      return (
+        <div>
+          <button
+            onClick={() =>
+              completeOtpVerification({
+                _id: "u_ver_1",
+                email: "verified.user@example.com",
+                locationVerified: true,
+              })
+            }
+          >
+            Complete OTP
+          </button>
+          <button onClick={() => refreshVerificationStatus()}>Refresh Status</button>
+          <span data-testid="ver-otp">{String(Boolean(verificationState?.otpVerified))}</span>
+          <span data-testid="ver-loc">{String(Boolean(verificationState?.locationVerified))}</span>
+          <span data-testid="ver-plan">{user?.plan || "free"}</span>
+        </div>
+      );
+    }
+
+    render(
+      <UserProvider>
+        <VerificationHarness />
+      </UserProvider>
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /complete otp/i }));
+    });
+    expect(screen.getByTestId("ver-otp")).toHaveTextContent("true");
+    expect(screen.getByTestId("ver-loc")).toHaveTextContent("true");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /refresh status/i }));
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("ver-plan")).toHaveTextContent("gold");
+    });
+
+    getSpy.mockRestore();
+  });
+
+  it("dispatches verification-required event on 403 requiresOtp without swallowing the rejection", async () => {
+    const events: any[] = [];
+    const listener = (e: Event) => events.push((e as CustomEvent).detail);
+    window.addEventListener("yourtube:verification-required", listener);
+
+    try {
+      const respHandlers = (axiosInstance.interceptors.response as any).handlers;
+      const rejected = respHandlers[respHandlers.length - 1].rejected;
+
+      await expect(
+        rejected({
+          config: {},
+          response: {
+            status: 403,
+            data: {
+              requiresOtp: true,
+              locationVerified: false,
+              message: "Location could not be verified. Security verification required.",
+            },
+          },
+        })
+      ).rejects.toMatchObject({
+        response: { status: 403 },
+      });
+
+      expect(events).toHaveLength(1);
+      expect(events[0].requiresOtp).toBe(true);
+      expect(events[0].locationVerified).toBe(false);
+    } finally {
+      window.removeEventListener("yourtube:verification-required", listener);
+    }
+  });
 });

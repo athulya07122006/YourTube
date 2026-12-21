@@ -37,6 +37,7 @@ import {
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { useUser } from "@/lib/AuthContext";
+import * as firebaseLib from "@/lib/firebase";
 import axiosInstance from "@/lib/axiosinstance";
 import { getVideoUrl } from "@/lib/videoUrl";
 import { formatVideoTime } from "@/components/Videopplayer";
@@ -402,6 +403,9 @@ export default function WatchPartyRoomPage() {
   useEffect(() => {
     if (!partyId || !user?._id) return;
 
+    let isCancelled = false;
+    let activeSocket: Socket | null = null;
+
     let backendUrl =
       process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:5000";
 
@@ -414,29 +418,64 @@ export default function WatchPartyRoomPage() {
       }
     }
 
-    const token =
+    const cachedToken =
       typeof window !== "undefined" ? localStorage.getItem("yourtube_token") : null;
 
-    if (!token) {
+    const firebaseAuth = firebaseLib.auth as {
+      currentUser?: { getIdToken: () => Promise<string> };
+    } | null;
+
+    if (!cachedToken && !firebaseAuth?.currentUser) {
       console.warn("[Socket.IO] Missing authentication token for watch party connection.");
       return;
     }
 
-    const deviceId =
-      typeof window !== "undefined" ? localStorage.getItem("yourtube_device_id") : null;
+    const setupSocket = async () => {
+      let token = cachedToken;
+      if (firebaseAuth?.currentUser) {
+        try {
+          const fresh = await firebaseAuth.currentUser.getIdToken();
+          if (fresh) {
+            token = fresh;
+            if (typeof window !== "undefined") {
+              localStorage.setItem("yourtube_token", fresh);
+            }
+          }
+        } catch (tokenErr) {
+          console.warn("[Socket.IO] Failed to refresh Firebase token:", tokenErr);
+        }
+      }
 
-    const socket = io(backendUrl, {
-      auth: { token, ...(deviceId ? { deviceId } : {}) },
-      withCredentials: true,
-      transports: ["websocket", "polling"],
-    });
+      if (isCancelled || !token) {
+        if (!token) {
+          console.warn("[Socket.IO] Missing authentication token for watch party connection.");
+        }
+        return;
+      }
 
-    socketRef.current = socket;
+      const deviceId =
+        typeof window !== "undefined" ? localStorage.getItem("yourtube_device_id") : null;
 
-    socket.on("connect", () => {
-      console.log("[Socket.IO] Connected to watch party server:", socket.id);
-      socket.emit("party:join", { partyId });
-    });
+      const socket = io(backendUrl, {
+        auth: { token, ...(deviceId ? { deviceId } : {}) },
+        withCredentials: true,
+        transports: ["websocket", "polling"],
+      });
+
+      activeSocket = socket;
+      socketRef.current = socket;
+
+      socket.on("connect", () => {
+        console.log("[Socket.IO] Connected to watch party server:", socket.id);
+        socket.emit("party:join", { partyId });
+      });
+
+      socket.on("connect_error", (err: Error) => {
+        console.error("[Socket.IO] Watch party connection rejected:", err.message);
+        if (err.message) {
+          toast.error(err.message);
+        }
+      });
 
     // Initial state sent from server when joining
     socket.on("party:init-state", async (data) => {
@@ -825,9 +864,18 @@ export default function WatchPartyRoomPage() {
       toast.info(message || "The host has ended this Watch Party.");
       router.push("/");
     });
+    };
+
+    void setupSocket();
 
     return () => {
-      socket.disconnect();
+      isCancelled = true;
+      if (activeSocket) {
+        activeSocket.disconnect();
+      }
+      if (socketRef.current && socketRef.current !== activeSocket) {
+        socketRef.current.disconnect();
+      }
       peerConnectionsRef.current.forEach((pc) => pc.close());
       peerConnectionsRef.current.clear();
     };

@@ -23,10 +23,116 @@ const INVALID_GEO_VALUES = new Set([
   "xx",
 ]);
 
-export const isValidGeoValue = (value) => {
+const isValidGeoValue = (value) => {
   if (typeof value !== "string") return false;
   const trimmed = value.trim().toLowerCase();
   return trimmed.length > 0 && !INVALID_GEO_VALUES.has(trimmed);
+};
+
+export { isValidGeoValue };
+
+const CITY_ALIASES = new Map([
+  ["bangalore", "bengaluru"],
+  ["bengaluru", "bengaluru"],
+  ["bengaluru urban", "bengaluru"],
+  ["cochin", "kochi"],
+  ["ernakulam", "kochi"],
+  ["kochi", "kochi"],
+  ["trivandrum", "thiruvananthapuram"],
+  ["thiruvananthapuram", "thiruvananthapuram"],
+  ["calicut", "kozhikode"],
+  ["kozhikode", "kozhikode"],
+  ["trichur", "thrissur"],
+  ["thrissur", "thrissur"],
+  ["bombay", "mumbai"],
+  ["mumbai", "mumbai"],
+  ["madras", "chennai"],
+  ["chennai", "chennai"],
+  ["calcutta", "kolkata"],
+  ["kolkata", "kolkata"],
+  ["new delhi", "delhi"],
+  ["delhi", "delhi"],
+  ["national capital territory of delhi", "delhi"],
+  ["nct of delhi", "delhi"],
+  ["gurgaon", "gurugram"],
+  ["gurugram", "gurugram"],
+  ["poona", "pune"],
+  ["pune", "pune"],
+  ["banaras", "varanasi"],
+  ["benares", "varanasi"],
+  ["varanasi", "varanasi"],
+  ["allahabad", "prayagraj"],
+  ["prayagraj", "prayagraj"],
+  ["baroda", "vadodara"],
+  ["vadodara", "vadodara"],
+  ["mysore", "mysuru"],
+  ["mysuru", "mysuru"],
+  ["mangalore", "mangaluru"],
+  ["mangaluru", "mangaluru"],
+]);
+
+const STATE_ALIASES = new Map([
+  ["kl", "kerala"],
+  ["kerala", "kerala"],
+  ["ka", "karnataka"],
+  ["karnataka", "karnataka"],
+  ["mh", "maharashtra"],
+  ["maharashtra", "maharashtra"],
+  ["tn", "tamil nadu"],
+  ["tamil nadu", "tamil nadu"],
+  ["tamilnadu", "tamil nadu"],
+  ["dl", "delhi"],
+  ["delhi", "delhi"],
+  ["national capital territory of delhi", "delhi"],
+  ["nct of delhi", "delhi"],
+  ["ap", "andhra pradesh"],
+  ["andhra pradesh", "andhra pradesh"],
+  ["tg", "telangana"],
+  ["ts", "telangana"],
+  ["telangana", "telangana"],
+  ["up", "uttar pradesh"],
+  ["uttar pradesh", "uttar pradesh"],
+  ["gj", "gujarat"],
+  ["gujarat", "gujarat"],
+  ["rj", "rajasthan"],
+  ["rajasthan", "rajasthan"],
+  ["wb", "west bengal"],
+  ["west bengal", "west bengal"],
+  ["pb", "punjab"],
+  ["punjab", "punjab"],
+  ["hr", "haryana"],
+  ["haryana", "haryana"],
+  ["ga", "goa"],
+  ["goa", "goa"],
+  ["mp", "madhya pradesh"],
+  ["madhya pradesh", "madhya pradesh"],
+  ["br", "bihar"],
+  ["bihar", "bihar"],
+  ["or", "odisha"],
+  ["od", "odisha"],
+  ["orissa", "odisha"],
+  ["odisha", "odisha"],
+  ["as", "assam"],
+  ["assam", "assam"],
+]);
+
+const normalizeGeoBase = (value = "") =>
+  String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(state of|province of)\s+/i, "")
+    .replace(/\s+/g, " ");
+
+export const normalizeCityName = (value = "") => {
+  const base = normalizeGeoBase(value);
+  return CITY_ALIASES.get(base) || base;
+};
+
+export const normalizeStateName = (value = "") => {
+  const base = normalizeGeoBase(value);
+  return STATE_ALIASES.get(base) || base;
 };
 
 const safeDecodeHeader = (value) => {
@@ -429,17 +535,22 @@ export const evaluateLoginSecurity = async (user, req, options = {}) => {
   const knownCities = allUserTrustedDevices
     .map((d) => d.city?.trim())
     .filter((c) => isValidGeoValue(c))
-    .map((c) => c.toLowerCase());
+    .map((c) => normalizeCityName(c));
 
   const knownStates = allUserTrustedDevices
     .map((d) => d.state?.trim())
     .filter((s) => isValidGeoValue(s))
-    .map((s) => s.toLowerCase());
+    .map((s) => normalizeStateName(s));
 
   let isNewDevice = !isDeviceTrusted;
   let isNewCity = false;
   let isNewState = false;
   let isLocationUnavailable = false;
+  const sameIpAsTrustedDevice = Boolean(
+    matchingDevice?.ip &&
+      location.ip &&
+      normalizeIp(matchingDevice.ip) === normalizeIp(location.ip)
+  );
   const storedDeviceLocationVerified = Boolean(
     isDeviceTrusted &&
       (matchingDevice?.locationVerified ||
@@ -448,32 +559,46 @@ export const evaluateLoginSecurity = async (user, req, options = {}) => {
 
   if (hasValidLocation) {
     if (allUserTrustedDevices.length > 0) {
-      if (knownCities.length === 0 || !knownCities.includes(currentCity.toLowerCase())) {
-        isNewCity = true;
-      }
-      if (knownStates.length === 0 || !knownStates.includes(currentState.toLowerCase())) {
-        isNewState = true;
+      const normalizedCurrentCity = normalizeCityName(currentCity);
+      const normalizedCurrentState = normalizeStateName(currentState);
+      // If the user's only prior verification occurred during a GeoIP outage (no stored city/state anywhere),
+      // allow GeoIP recovery on the exact same trusted device & IP to backfill their location rather than false-blocking.
+      const recoveringInitialLocationOnSameDeviceIp = Boolean(
+        isDeviceTrusted && sameIpAsTrustedDevice && knownCities.length === 0 && knownStates.length === 0
+      );
+
+      if (!recoveringInitialLocationOnSameDeviceIp) {
+        if (knownCities.length === 0 || !knownCities.includes(normalizedCurrentCity)) {
+          isNewCity = true;
+        }
+        if (knownStates.length === 0 || !knownStates.includes(normalizedCurrentState)) {
+          isNewState = true;
+        }
       }
     }
   } else {
     // Geolocation is temporarily unavailable or invalid: NEVER treat "Unknown" as a new trusted city/state match.
-    // Separate OTP device trust from GeoIP availability: if THIS exact OTP-trusted device at THIS exact IP
-    // has already been verified, preserve session continuity across temporary GeoIP provider outages/reloads.
-    // Unverified devices or requests arriving from a different IP still fail closed.
+    // Separate OTP device trust from GeoIP availability:
+    // - Unverified / new / revoked devices ALWAYS fail closed.
+    // - Devices verified only during an outage (storedDeviceLocationVerified === false) require the same IP.
+    // - Devices that already completed OTP + valid location verification preserve continuity on active in-app
+    //   requests (isLoginAttempt === false) across transient GeoIP outages/dual-stack/ISP IP shifts, while fresh
+    //   logins from a changed public IP during an outage still require verification.
     const isLoopback = isPrivateOrLoopbackIp(location.ip);
     const hasExistingVerifiedLocations = knownCities.length > 0 || knownStates.length > 0;
-    const sameIpAsTrustedDevice = Boolean(matchingDevice?.ip && matchingDevice.ip === location.ip);
-    const trustedSameIpSession = Boolean(isDeviceTrusted && sameIpAsTrustedDevice);
+    const trustedOutageContinuity = Boolean(
+      isDeviceTrusted &&
+        (sameIpAsTrustedDevice || (!isLoginAttempt && storedDeviceLocationVerified))
+    );
 
-    if (!isLoopback && !trustedSameIpSession && isLoginAttempt) {
-      // Fresh login from an untrusted device or unverified/different public IP cannot verify location -> require OTP
+    if (!isLoopback && !trustedOutageContinuity && isLoginAttempt) {
       isLocationUnavailable = true;
-    } else if (!trustedSameIpSession && (hasExistingVerifiedLocations || !sameIpAsTrustedDevice)) {
-      // Different IP or untrusted device during a GeoIP outage must fail closed
+    } else if (!trustedOutageContinuity && (hasExistingVerifiedLocations || !sameIpAsTrustedDevice)) {
       isLocationUnavailable = true;
     }
   }
 
+  const otpVerified = Boolean(isDeviceTrusted && matchingDevice?.otpVerified !== false);
   const requiresOtp = isNewDevice || isNewCity || isNewState || isLocationUnavailable;
   const locationVerified = hasValidLocation
     ? !isNewDevice && !isNewCity && !isNewState
@@ -501,9 +626,28 @@ export const evaluateLoginSecurity = async (user, req, options = {}) => {
     isNewCity,
     isNewState,
     isLocationUnavailable,
-    otpVerified: isDeviceTrusted,
+    deviceTrusted: isDeviceTrusted,
+    otpVerified,
     locationVerified,
     locationAvailable: hasValidLocation,
+    verificationState: {
+      authenticated: true,
+      deviceTrusted: isDeviceTrusted,
+      otpVerified,
+      locationVerified,
+      locationAvailable: hasValidLocation,
+      requiresOtp,
+      city: hasValidLocation
+        ? currentCity
+        : isValidGeoValue(matchingDevice?.city)
+        ? matchingDevice.city
+        : currentCity,
+      state: hasValidLocation
+        ? currentState
+        : isValidGeoValue(matchingDevice?.state)
+        ? matchingDevice.state
+        : currentState,
+    },
     matchingDeviceId: matchingDevice?._id || null,
     deviceId,
     isNewGeneratedId,

@@ -128,6 +128,19 @@ async function runSecurityEnforcementSuite() {
             json: async () => ({ messageId: "<sec-otp-msg@brevo>" }),
           };
         }
+        if (opts.aliasCity) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "application/json" },
+            json: async () => ({
+              success: true,
+              city: opts.aliasCity,
+              region: opts.aliasState || "KL",
+              country: "India",
+            }),
+          };
+        }
         if (opts.geojsOnly) {
           if (strUrl.includes("get.geojs.io")) {
             return {
@@ -959,6 +972,132 @@ async function runSecurityEnforcementSuite() {
       .set("x-forwarded-for", "203.0.113.10");
     assert.strictEqual(getPartyRes.status, 200, "Watch Party retrieval must succeed");
 
+    const joinPartyRes = await request(app)
+      .post("/watch-party/join")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({ partyId: createdPartyId });
+    assert.strictEqual(joinPartyRes.status, 200, "Watch Party join must succeed for verified user during outage");
+
+    // Socket.IO Watch Party connection during GeoIP outage with verified device
+    const partySocket = await connectSocketExpectSuccess(
+      socketUrl,
+      { token: `test-token-${user.email}`, deviceId: verifiedDeviceId },
+      { "x-forwarded-for": "203.0.113.10" }
+    );
+    partySocket.disconnect();
+
+    // Authoritative /auth/verification-status on refresh during outage
+    const verStatusOutage = await request(app)
+      .get("/auth/verification-status")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.10");
+    assert.strictEqual(verStatusOutage.status, 200);
+    assert.strictEqual(verStatusOutage.body.authenticated, true);
+    assert.strictEqual(verStatusOutage.body.deviceTrusted, true);
+    assert.strictEqual(verStatusOutage.body.otpVerified, true);
+    assert.strictEqual(verStatusOutage.body.locationVerified, true);
+
+    // Active session mid-outage dual-stack/mobile IP rotation remains allowed for verified device,
+    // while a fresh login check from a different public IP during outage still requires OTP!
+    const midSessionShiftRes = await request(app)
+      .get(`/watch-party/${createdPartyId}`)
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.150");
+    assert.strictEqual(
+      midSessionShiftRes.status,
+      200,
+      "Active verified session must survive transient GeoIP outage even on ISP IP rotation"
+    );
+
+    const freshLoginChangedIpOutage = await request(app)
+      .post("/auth/login-security/check")
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.150")
+      .send({});
+    assert.strictEqual(
+      freshLoginChangedIpOutage.status,
+      200
+    );
+    assert.strictEqual(
+      freshLoginChangedIpOutage.body.status,
+      "otp_required",
+      "Fresh login from changed public IP during GeoIP outage must still require verification"
+    );
+    await OTPChallenge.updateMany({ user: user._id }, { $set: { isUsed: true } });
+
+    // Cross-provider GeoIP alias normalization: Cochin / KL matches verified Kochi / Kerala
+    clearGeoCache();
+    installGeoAndBrevoFetch({ aliasCity: "Cochin", aliasState: "KL" });
+    const aliasCheckRes = await request(app)
+      .get(`/watch-party/${createdPartyId}`)
+      .set("Authorization", userToken)
+      .set("x-device-id", verifiedDeviceId)
+      .set("x-forwarded-for", "203.0.113.99");
+    assert.strictEqual(
+      aliasCheckRes.status,
+      200,
+      "GeoIP city/state aliases (Cochin/KL vs Kochi/Kerala) must not false-trigger location failure"
+    );
+
+    // Outage-verified device backfills real city/state once GeoIP recovers on same device+IP
+    clearGeoCache();
+    installGeoAndBrevoFetch({ failGeo: true });
+    const outageRecoverDevice = "outage-backfill-device-01";
+    await TrustedDevice.deleteMany({ user: user._id });
+    const checkInitialOutage = await request(app)
+      .post("/auth/login-security/check")
+      .set("Authorization", userToken)
+      .set("x-device-id", outageRecoverDevice)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({});
+    const verifyInitialOutage = await request(app)
+      .post("/auth/otp/verify")
+      .set("Authorization", userToken)
+      .set("x-device-id", outageRecoverDevice)
+      .send({ challengeId: checkInitialOutage.body.challengeId, otp: checkInitialOutage.body._testOtp });
+    assert.strictEqual(verifyInitialOutage.body.otpVerified, true);
+    assert.strictEqual(verifyInitialOutage.body.locationVerified, false);
+
+    clearGeoCache();
+    installGeoAndBrevoFetch(); // GeoIP returns Kochi, Kerala for 203.0.113.10
+    const backfillPartyRes = await request(app)
+      .post("/watch-party/create")
+      .set("Authorization", userToken)
+      .set("x-device-id", outageRecoverDevice)
+      .set("x-forwarded-for", "203.0.113.10")
+      .send({ videoId: testPartyVideo._id.toString() });
+    assert.strictEqual(
+      backfillPartyRes.status,
+      201,
+      "Recovering GeoIP on same trusted outage device+IP must backfill locationVerified without false re-prompt"
+    );
+    const backfilledDev = await TrustedDevice.findOne({
+      user: user._id,
+      hashedDeviceId: hashDeviceId(outageRecoverDevice),
+    });
+    assert.strictEqual(backfilledDev.locationVerified, true);
+    assert.strictEqual(backfilledDev.city, "Kochi");
+
+    // Restore verifiedDeviceId Kochi/Kerala record for downstream checks
+    await TrustedDevice.create({
+      user: user._id,
+      hashedDeviceId: hashDeviceId(verifiedDeviceId),
+      ip: "203.0.113.10",
+      city: "Kochi",
+      state: "Kerala",
+      country: "India",
+      otpVerified: true,
+      locationVerified: true,
+      isTrusted: true,
+      isRevoked: false,
+      lastLoginAt: new Date(),
+    });
+
     // Core video/comment/like/history endpoints remain functional
     const commentRes = await request(app)
       .post("/comment/postcomment")
@@ -987,7 +1126,10 @@ async function runSecurityEnforcementSuite() {
       "geojs.io fallback must resolve same-city IP cleanly when ipwho.is and ipapi.co are rate-limited"
     );
 
-    const refreshedDevRecord = await TrustedDevice.findById(savedVerifiedDev._id);
+    const refreshedDevRecord = await TrustedDevice.findOne({
+      user: user._id,
+      hashedDeviceId: hashDeviceId(verifiedDeviceId),
+    });
     assert.strictEqual(refreshedDevRecord.ip, "203.0.113.88", "Allowed check must keep verified IP fresh");
 
     // 4. Genuine security boundaries remain intact: unverified device OR genuinely new city still blocked
