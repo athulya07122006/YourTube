@@ -462,16 +462,12 @@ describe("Production Recovery Regression Tests", () => {
             authenticated: true,
             deviceTrusted: true,
             otpVerified: true,
-            locationVerified: true,
             requiresOtp: false,
             securityVerification: {
               authenticated: true,
               deviceTrusted: true,
               otpVerified: true,
-              locationVerified: true,
               requiresOtp: false,
-              city: "Kochi",
-              state: "Kerala",
             },
             user: {
               _id: "u_ver_1",
@@ -479,7 +475,6 @@ describe("Production Recovery Regression Tests", () => {
               name: "Verified User",
               plan: "gold",
               otpVerified: true,
-              locationVerified: true,
             },
           },
         };
@@ -496,7 +491,6 @@ describe("Production Recovery Regression Tests", () => {
               completeOtpVerification({
                 _id: "u_ver_1",
                 email: "verified.user@example.com",
-                locationVerified: true,
               })
             }
           >
@@ -504,7 +498,7 @@ describe("Production Recovery Regression Tests", () => {
           </button>
           <button onClick={() => refreshVerificationStatus()}>Refresh Status</button>
           <span data-testid="ver-otp">{String(Boolean(verificationState?.otpVerified))}</span>
-          <span data-testid="ver-loc">{String(Boolean(verificationState?.locationVerified))}</span>
+          <span data-testid="ver-trusted">{String(Boolean(verificationState?.deviceTrusted))}</span>
           <span data-testid="ver-plan">{user?.plan || "free"}</span>
         </div>
       );
@@ -520,7 +514,7 @@ describe("Production Recovery Regression Tests", () => {
       fireEvent.click(screen.getByRole("button", { name: /complete otp/i }));
     });
     expect(screen.getByTestId("ver-otp")).toHaveTextContent("true");
-    expect(screen.getByTestId("ver-loc")).toHaveTextContent("true");
+    expect(screen.getByTestId("ver-trusted")).toHaveTextContent("true");
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /refresh status/i }));
@@ -548,8 +542,8 @@ describe("Production Recovery Regression Tests", () => {
             status: 403,
             data: {
               requiresOtp: true,
-              locationVerified: false,
-              message: "Location could not be verified. Security verification required.",
+              deviceTrusted: false,
+              message: "Unrecognized device. Security verification required.",
             },
           },
         })
@@ -559,7 +553,7 @@ describe("Production Recovery Regression Tests", () => {
 
       expect(events).toHaveLength(1);
       expect(events[0].requiresOtp).toBe(true);
-      expect(events[0].locationVerified).toBe(false);
+      expect(events[0].deviceTrusted).toBe(false);
     } finally {
       window.removeEventListener("yourtube:verification-required", listener);
     }

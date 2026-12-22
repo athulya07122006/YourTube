@@ -284,22 +284,16 @@ export default function VerifyLoginPage() {
             Verify Your Identity
           </h1>
           <p className="text-xs text-gray-500 max-w-sm mx-auto">
-            A sign-in attempt was detected from an unrecognized device or new location. Enter the 6-digit passcode to verify and trust this device.
+            A sign-in attempt was detected from an unrecognized device. Enter the 6-digit passcode to verify and trust this device.
           </p>
         </div>
 
-        {/* Location & Device Info Card */}
+        {/* Device Info Card */}
         {challenge?.deviceMetadata && (
           <div className="bg-gray-50 rounded-xl p-3.5 border border-gray-200/70 text-xs space-y-1">
             <div className="flex justify-between text-gray-600">
               <span className="text-gray-400">Device:</span>
               <span className="font-semibold text-gray-800">{challenge.deviceMetadata.deviceName || "Web Browser"}</span>
-            </div>
-            <div className="flex justify-between text-gray-600">
-              <span className="text-gray-400">Approx. Location:</span>
-              <span className="font-semibold text-gray-800">
-                {[challenge.deviceMetadata.city, challenge.deviceMetadata.state, challenge.deviceMetadata.country].filter(Boolean).join(", ") || "India"}
-              </span>
             </div>
           </div>
         )}

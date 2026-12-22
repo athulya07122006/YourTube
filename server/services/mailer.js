@@ -834,9 +834,6 @@ export const sendSecurityOtpEmail = async ({
   otp,
   userName = "User",
   deviceName = "Web Browser",
-  city = "Unknown City",
-  state = "Unknown State",
-  country = "India",
   expiryMinutes = 5,
 }) => {
   const normalizedRecipient = extractBareEmail(toEmail);
@@ -861,8 +858,6 @@ export const sendSecurityOtpEmail = async ({
           : "Email provider is not configured (set BREVO_API_KEY and BREVO_FROM_EMAIL).",
       };
     }
-
-    const locationString = [city, state, country].filter(Boolean).join(", ");
 
     const htmlBody = `
       <!DOCTYPE html>
@@ -897,7 +892,7 @@ export const sendSecurityOtpEmail = async ({
           </div>
           <div class="content">
             <p>Hello <strong>${userName}</strong>,</p>
-            <p>A sign-in attempt was detected from a <strong>new device or location</strong>. To ensure your account security, please enter the one-time verification code below:</p>
+            <p>A sign-in attempt was detected from an <strong>unrecognized device</strong>. To ensure your account security, please enter the one-time verification code below:</p>
             
             <div class="otp-box">
               <div style="font-size: 11px; text-transform: uppercase; color: #991b1b; font-weight: 700; letter-spacing: 1px;">Your One-Time Passcode</div>
@@ -910,10 +905,6 @@ export const sendSecurityOtpEmail = async ({
               <tr>
                 <td>Device / Browser</td>
                 <td>${deviceName}</td>
-              </tr>
-              <tr>
-                <td>Approximate Location</td>
-                <td>${locationString}</td>
               </tr>
               <tr>
                 <td>Timestamp (IST)</td>

@@ -1,7 +1,6 @@
 import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
-import TrustedDevice from "../Modals/TrustedDevice.js";
 import { evaluateLoginSecurity, hashDeviceId } from "../services/securityService.js";
 
 const isUserConfiguredAsModerator = (email) => {
@@ -15,10 +14,9 @@ const isUserConfiguredAsModerator = (email) => {
 
 /**
  * Verifies that the incoming request or socket handshake originates from a
- * verified, non-revoked TrustedDevice whose location is authorized and has no
- * pending unused OTP challenge.
+ * verified, non-revoked TrustedDevice and has no pending unused OTP challenge.
  */
-export const verifyDeviceAndLocationTrust = async (req, user) => {
+export const verifyDeviceTrust = async (req, user) => {
   const deviceId = req?.headers?.["x-device-id"] || req?.cookies?.yourtube_device_id;
   if (!deviceId || !String(deviceId).trim()) {
     return {
@@ -48,13 +46,11 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
       isExpired,
       deviceTrusted: false,
       otpVerified: false,
-      locationVerified: false,
     };
   }
 
   const assessment = await evaluateLoginSecurity(user, req, {
     requireExistingDeviceId: true,
-    isLoginAttempt: false,
   });
 
   if (assessment.status !== "allowed") {
@@ -64,40 +60,10 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
         assessment.reason ||
         "Device verification required. Please complete OTP verification to access protected resources.",
       isNewDevice: assessment.isNewDevice,
-      isNewCity: assessment.isNewCity,
-      isNewState: assessment.isNewState,
-      isLocationUnavailable: assessment.isLocationUnavailable,
       deviceTrusted: Boolean(assessment.deviceTrusted),
       otpVerified: Boolean(assessment.otpVerified),
-      locationVerified: Boolean(assessment.locationVerified),
       verificationState: assessment.verificationState,
     };
-  }
-
-  // Keep verified IP and location metadata fresh when a trusted session passes a verified GeoIP lookup
-  if (assessment.matchingDeviceId && assessment.locationAvailable) {
-    const verifiedIp = assessment.deviceMetadata?.ip || null;
-    await TrustedDevice.updateOne(
-      {
-        _id: assessment.matchingDeviceId,
-        $or: [
-          { locationVerified: { $ne: true } },
-          { otpVerified: { $ne: true } },
-          ...(verifiedIp ? [{ ip: { $ne: verifiedIp } }] : []),
-        ],
-      },
-      {
-        $set: {
-          otpVerified: true,
-          locationVerified: true,
-          locationVerifiedAt: new Date(),
-          ...(verifiedIp ? { ip: verifiedIp } : {}),
-          city: assessment.deviceMetadata.city,
-          state: assessment.deviceMetadata.state,
-          country: assessment.deviceMetadata.country,
-        },
-      }
-    );
   }
 
   return {
@@ -105,13 +71,12 @@ export const verifyDeviceAndLocationTrust = async (req, user) => {
     assessment,
     deviceTrusted: Boolean(assessment.deviceTrusted),
     otpVerified: Boolean(assessment.otpVerified),
-    locationVerified: Boolean(assessment.locationVerified),
     verificationState: assessment.verificationState,
   };
 };
 
 /**
- * Middleware: Verify Firebase ID Token & Enforce Trusted Device + Location Verification
+ * Middleware: Verify Firebase ID Token & Enforce Trusted Device Verification
  * Does NOT trust client-supplied user IDs or emails.
  * Derives user identity strictly from verified Firebase token.
  */
@@ -152,14 +117,13 @@ export const verifyAuth = async (req, res, next) => {
       req.firebaseUser = { uid: "test-uid-" + email, email };
 
       if (!isSecurityVerificationRoute) {
-        const trust = await verifyDeviceAndLocationTrust(req, user);
+        const trust = await verifyDeviceTrust(req, user);
         if (!trust.allowed) {
           return res.status(403).json({
             message: trust.reason,
             requiresOtp: true,
             deviceTrusted: Boolean(trust.deviceTrusted),
             otpVerified: Boolean(trust.otpVerified),
-            locationVerified: Boolean(trust.locationVerified),
             ...(trust.challengeId ? { challengeId: trust.challengeId } : {}),
             ...(trust.isExpired ? { isExpired: true } : {}),
           });
@@ -229,14 +193,13 @@ export const verifyAuth = async (req, res, next) => {
     req.firebaseUser = decodedToken;
 
     if (!isSecurityVerificationRoute) {
-      const trust = await verifyDeviceAndLocationTrust(req, user);
+      const trust = await verifyDeviceTrust(req, user);
       if (!trust.allowed) {
         return res.status(403).json({
           message: trust.reason,
           requiresOtp: true,
           deviceTrusted: Boolean(trust.deviceTrusted),
           otpVerified: Boolean(trust.otpVerified),
-          locationVerified: Boolean(trust.locationVerified),
           ...(trust.challengeId ? { challengeId: trust.challengeId } : {}),
           ...(trust.isExpired ? { isExpired: true } : {}),
         });
@@ -297,7 +260,7 @@ export const optionalAuth = async (req, res, next) => {
     }
 
     if (!isAuthBootstrapRoute) {
-      const trust = await verifyDeviceAndLocationTrust(req, user);
+      const trust = await verifyDeviceTrust(req, user);
       if (!trust.allowed) {
         req.user = null;
         return next();

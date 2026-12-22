@@ -4,7 +4,7 @@ import { getFirebaseAuth } from "../config/firebaseAdmin.js";
 import User from "../Modals/Auth.js";
 import WatchParty from "../Modals/WatchParty.js";
 import WatchPartyMessage from "../Modals/WatchPartyMessage.js";
-import { verifyDeviceAndLocationTrust } from "../middleware/auth.js";
+import { verifyDeviceTrust } from "../middleware/auth.js";
 import { isPrivateOrLoopbackIp, normalizeIp } from "./securityService.js";
 
 let io = null;
@@ -167,7 +167,7 @@ export const initSocketServer = (httpServer) => {
         socket: { remoteAddress: socket.handshake.address },
       };
 
-      const trust = await verifyDeviceAndLocationTrust(socketReq, user);
+      const trust = await verifyDeviceTrust(socketReq, user);
       if (!trust.allowed) {
         return next(new Error(trust.reason || "Device verification required. Please complete OTP verification."));
       }

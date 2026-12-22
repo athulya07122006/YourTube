@@ -13,7 +13,6 @@ import {
   Trash2,
   Check,
   RefreshCw,
-  MapPin,
   Calendar,
   AlertTriangle,
   History,
@@ -28,9 +27,6 @@ interface DeviceItem {
   deviceName: string;
   browser: string;
   os: string;
-  city?: string;
-  state?: string;
-  country?: string;
   lastLoginAt: string;
   createdAt: string;
   isTrusted: boolean;
@@ -42,9 +38,6 @@ interface LoginHistoryItem {
   deviceName: string;
   browser: string;
   os: string;
-  city?: string;
-  state?: string;
-  country?: string;
   status: string;
   reason?: string;
   createdAt: string;
@@ -301,7 +294,7 @@ export default function SettingsPage() {
                     <span>Trusted Devices & Active Sessions</span>
                   </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Devices recognized by YourTube. Logins from new devices or unseen locations trigger two-step verification.
+                    Devices recognized by YourTube. Logins from unrecognized devices trigger two-step verification.
                   </p>
                 </div>
                 <Button
@@ -351,11 +344,6 @@ export default function SettingsPage() {
                             </div>
                             <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                               <span className="flex items-center gap-1">
-                                <MapPin className="w-3.5 h-3.5" />
-                                {[device.city, device.state, device.country].filter(Boolean).join(", ") || "India"}
-                              </span>
-                              <span>•</span>
-                              <span className="flex items-center gap-1">
                                 <Calendar className="w-3.5 h-3.5" />
                                 Last active {format(new Date(device.lastLoginAt || device.createdAt), "dd MMM yyyy, h:mm a")}
                               </span>
@@ -388,7 +376,7 @@ export default function SettingsPage() {
                   <span>Recent Login History</span>
                 </h3>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  Audit log of recent sign-in events, locations, and security challenge outcomes.
+                  Audit log of recent sign-in events, devices, and security challenge outcomes.
                 </p>
               </div>
 
@@ -403,7 +391,6 @@ export default function SettingsPage() {
                       <tr>
                         <th className="py-3 px-6">Timestamp</th>
                         <th className="py-3 px-6">Device</th>
-                        <th className="py-3 px-6">Location</th>
                         <th className="py-3 px-6">Security Status</th>
                       </tr>
                     </thead>
@@ -414,9 +401,6 @@ export default function SettingsPage() {
                             {format(new Date(item.createdAt), "dd MMM yyyy, h:mm a")}
                           </td>
                           <td className="py-3.5 px-6 text-foreground">{item.deviceName}</td>
-                          <td className="py-3.5 px-6 text-muted-foreground">
-                            {[item.city, item.state, item.country].filter(Boolean).join(", ") || "India"}
-                          </td>
                           <td className="py-3.5 px-6">
                             <span
                               className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase ${

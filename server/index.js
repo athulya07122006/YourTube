@@ -120,9 +120,6 @@ app.use(
       "Authorization",
       "X-Razorpay-Signature",
       "x-device-id",
-      ...(process.env.NODE_ENV === "test"
-        ? ["x-test-city", "x-test-state", "x-test-country", "x-test-ip"]
-        : []),
     ],
   })
 );

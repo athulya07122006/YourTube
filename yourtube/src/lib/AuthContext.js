@@ -69,7 +69,6 @@ export const UserProvider = ({ children }) => {
       authenticated: true,
       deviceTrusted: true,
       otpVerified: userData?.otpVerified !== false,
-      locationVerified: Boolean(userData?.locationVerified),
       requiresOtp: false,
     };
     setVerificationState(nextVerification);
@@ -78,7 +77,6 @@ export const UserProvider = ({ children }) => {
         ? {
             ...userData,
             otpVerified: userData?.otpVerified !== false,
-            locationVerified: Boolean(userData?.locationVerified ?? nextVerification.locationVerified),
           }
         : userData
     );
@@ -180,15 +178,12 @@ export const UserProvider = ({ children }) => {
       return { status: "otp_required" };
     }
 
-    // Recognized device & location -> allow normal access
+    // Recognized trusted device -> allow normal access
     const authenticatedUser = secCheck.data?.user || response.data?.result;
     const nextVerification = secCheck.data?.securityVerification || {
       authenticated: true,
       deviceTrusted: true,
       otpVerified: Boolean(secCheck.data?.otpVerified ?? true),
-      locationVerified: Boolean(
-        secCheck.data?.locationVerified ?? authenticatedUser?.locationVerified
-      ),
       requiresOtp: false,
     };
     setVerificationState(nextVerification);
@@ -196,7 +191,6 @@ export const UserProvider = ({ children }) => {
       login({
         ...authenticatedUser,
         otpVerified: nextVerification.otpVerified,
-        locationVerified: nextVerification.locationVerified,
       });
     }
     return { status: "authenticated", user: authenticatedUser, verificationState: nextVerification };
@@ -294,7 +288,6 @@ export const UserProvider = ({ children }) => {
           authenticated: Boolean(res.data.authenticated),
           deviceTrusted: Boolean(res.data.deviceTrusted),
           otpVerified: Boolean(res.data.otpVerified),
-          locationVerified: Boolean(res.data.locationVerified),
           requiresOtp: Boolean(res.data.requiresOtp),
         };
         setVerificationState(nextVerification);

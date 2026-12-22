@@ -33,9 +33,6 @@ describe("VerifyLoginPage (Enhanced OTP Error Handling & User Recovery)", () => 
     cooldownSeconds: 60,
     deviceMetadata: {
       deviceName: "Chrome on macOS",
-      city: "Bangalore",
-      state: "Karnataka",
-      country: "India",
     },
   };
 
@@ -45,14 +42,15 @@ describe("VerifyLoginPage (Enhanced OTP Error Handling & User Recovery)", () => 
     sessionStorage.setItem("otp_challenge", JSON.stringify(sampleChallenge));
   });
 
-  it("renders the 6-digit OTP inputs, device info, masked destination, and expiration timer", () => {
+  it("renders the 6-digit OTP inputs, device info, masked destination, and expiration timer without location UI", () => {
     render(<VerifyLoginPage />);
 
     expect(screen.getByText("TWO-STEP LOGIN VERIFICATION")).toBeInTheDocument();
     expect(screen.getByText("Verify Your Identity")).toBeInTheDocument();
     expect(screen.getByText(/t\*\*\*r@example\.com/)).toBeInTheDocument();
     expect(screen.getByText("Chrome on macOS")).toBeInTheDocument();
-    expect(screen.getByText("Bangalore, Karnataka, India")).toBeInTheDocument();
+    expect(screen.queryByText(/Approx\. Location/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/new location/i)).not.toBeInTheDocument();
 
     const inputs = screen.getAllByRole("textbox");
     expect(inputs).toHaveLength(6);

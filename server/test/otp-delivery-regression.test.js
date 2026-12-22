@@ -12,7 +12,7 @@ import { connectDB, closeDB } from "../config/db.js";
 import User from "../Modals/Auth.js";
 import TrustedDevice from "../Modals/TrustedDevice.js";
 import OTPChallenge from "../Modals/OTPChallenge.js";
-import { clearGeoCache, hashDeviceId } from "../services/securityService.js";
+import { hashDeviceId } from "../services/securityService.js";
 import { checkLoginSecurity, sendOtp } from "../controllers/security.js";
 
 const mockResRecorder = () => {
@@ -90,27 +90,7 @@ async function runOtpDeliveryRegressionTests() {
           };
         }
 
-        // Mock GeoIP consistently for Kochi, Kerala
-        if (strUrl.includes("203.0.113.50")) {
-          return {
-            ok: true,
-            status: 200,
-            headers: { get: () => "application/json" },
-            json: async () => ({
-              success: true,
-              city: "Kochi",
-              region: "Kerala",
-              country: "India",
-            }),
-          };
-        }
-
-        return {
-          ok: true,
-          status: 200,
-          headers: { get: () => "application/json" },
-          json: async () => ({ success: false }),
-        };
+        throw new Error(`Unexpected external fetch call during OTP regression test: ${strUrl}`);
       };
     };
 
@@ -142,8 +122,6 @@ async function runOtpDeliveryRegressionTests() {
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${devUser.email}`)
       .set("x-device-id", devDevice)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send({});
 
     assert.strictEqual(devCheck.status, 200);
@@ -176,8 +154,6 @@ async function runOtpDeliveryRegressionTests() {
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${devUser.email}`)
       .set("x-device-id", devDevice)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send({});
     assert.strictEqual(trustedRes.status, 200);
     assert.strictEqual(trustedRes.body.status, "allowed");
@@ -204,8 +180,6 @@ async function runOtpDeliveryRegressionTests() {
         },
         headers: {
           "x-device-id": "google-device-001",
-          "x-test-city": "Kochi",
-          "x-test-state": "Kerala",
           "user-agent": "Chrome/130",
         },
         cookies: {},
@@ -237,8 +211,6 @@ async function runOtpDeliveryRegressionTests() {
         },
         headers: {
           "x-device-id": "google-device-001",
-          "x-test-city": "Kochi",
-          "x-test-state": "Kerala",
           "user-agent": "Chrome/130",
         },
         cookies: {},
@@ -277,8 +249,6 @@ async function runOtpDeliveryRegressionTests() {
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${devUser.email}`)
       .set("x-device-id", failDevice)
-      .set("x-test-city", "Mumbai")
-      .set("x-test-state", "Maharashtra")
       .send({});
 
     assert.strictEqual(
@@ -306,9 +276,7 @@ async function runOtpDeliveryRegressionTests() {
     const blockedProtected = await request(app)
       .get("/download/status")
       .set("Authorization", `Bearer test-token-${devUser.email}`)
-      .set("x-device-id", failDevice)
-      .set("x-test-city", "Mumbai")
-      .set("x-test-state", "Maharashtra");
+      .set("x-device-id", failDevice);
     assert.strictEqual(blockedProtected.status, 403);
 
     // Once Brevo recovers, immediate resend succeeds (cooldown was 0 on failure)
@@ -339,7 +307,6 @@ async function runOtpDeliveryRegressionTests() {
     delete process.env.BREVO_API_KEY;
     delete process.env.BREVO_FROM_EMAIL;
     process.env.NODE_ENV = "production";
-    clearGeoCache();
 
     const missingConfigRec = mockResRecorder();
     await checkLoginSecurity(
@@ -389,7 +356,6 @@ async function runOtpDeliveryRegressionTests() {
     console.log("=======================================================================");
   } finally {
     global.fetch = originalFetch;
-    clearGeoCache();
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
       else process.env[k] = v;

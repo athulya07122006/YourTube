@@ -95,13 +95,11 @@ async function runMultiUserIsolationTests() {
     const deviceA_Id = "laptop_hardware_id_alice_777";
     const deviceB_Id = "desktop_pc_hardware_id_bob_999";
 
-    // User A on Laptop in Bangalore
+    // User A on Laptop
     const checkResA = await request(app)
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${userA_Laptop.email}`)
       .set("x-device-id", deviceA_Id)
-      .set("x-test-city", "Bengaluru")
-      .set("x-test-state", "Karnataka")
       .send();
 
     assert.strictEqual(checkResA.status, 200);
@@ -118,13 +116,11 @@ async function runMultiUserIsolationTests() {
     assert.strictEqual(verifyA.body.success, true);
     console.log("   ✅ User A (Laptop) authenticated and verified device in Bengaluru.");
 
-    // User B on PC in Delhi
+    // User B on PC
     const checkResB = await request(app)
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${userB_PC.email}`)
       .set("x-device-id", deviceB_Id)
-      .set("x-test-city", "Delhi")
-      .set("x-test-state", "Delhi")
       .send();
 
     assert.strictEqual(checkResB.status, 200);

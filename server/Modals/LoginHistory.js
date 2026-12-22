@@ -27,18 +27,6 @@ const loginHistorySchema = new mongoose.Schema(
     ip: {
       type: String,
     },
-    city: {
-      type: String,
-      default: "Unknown City",
-    },
-    state: {
-      type: String,
-      default: "Unknown State",
-    },
-    country: {
-      type: String,
-      default: "India",
-    },
     status: {
       type: String,
       enum: ["allowed", "otp_required", "otp_verified", "otp_failed", "blocked"],

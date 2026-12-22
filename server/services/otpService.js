@@ -10,7 +10,6 @@ const MAX_ATTEMPTS = 5;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const normalizeEmail = (value = "") => String(value || "").trim().toLowerCase();
-const normalizeLocationValue = (value = "") => String(value || "").trim().toLowerCase();
 
 /**
  * Hashes OTP with secret salt before database persistence.
@@ -31,7 +30,7 @@ export const generateSecureOTP = () => {
 };
 
 /**
- * Creates and dispatches an OTP challenge for unrecognized device or location.
+ * Creates and dispatches an OTP challenge for an unrecognized or revoked device.
  */
 export const createAndSendOTPChallenge = async ({
   user,
@@ -93,11 +92,7 @@ export const createAndSendOTPChallenge = async ({
 
     if (
       activeSentChallenge &&
-      (activeSentChallenge.attempts || 0) < (activeSentChallenge.maxAttempts || MAX_ATTEMPTS) &&
-      normalizeLocationValue(activeSentChallenge.deviceMetadata?.city) ===
-        normalizeLocationValue(deviceMetadata?.city) &&
-      normalizeLocationValue(activeSentChallenge.deviceMetadata?.state) ===
-        normalizeLocationValue(deviceMetadata?.state)
+      (activeSentChallenge.attempts || 0) < (activeSentChallenge.maxAttempts || MAX_ATTEMPTS)
     ) {
       const elapsedMs = now.getTime() - new Date(activeSentChallenge.lastSentAt).getTime();
       const cooldownSeconds = Math.max(1, Math.ceil((RESEND_COOLDOWN_MS - elapsedMs) / 1000));
@@ -151,9 +146,6 @@ export const createAndSendOTPChallenge = async ({
       otp: rawOtp, // transmitted securely in email, never stored
       userName: user.name || user.channelname || "Subscriber",
       deviceName: deviceMetadata?.deviceName || "New Device",
-      city: deviceMetadata?.city || "Unknown City",
-      state: deviceMetadata?.state || "Unknown State",
-      country: deviceMetadata?.country || "India",
       expiryMinutes: 5,
     });
   } else {
@@ -176,9 +168,6 @@ export const createAndSendOTPChallenge = async ({
         otp: rawOtp,
         userName: user.name || user.channelname || "Subscriber",
         deviceName: deviceMetadata?.deviceName || "New Device",
-        city: deviceMetadata?.city || "Unknown City",
-        state: deviceMetadata?.state || "Unknown State",
-        country: deviceMetadata?.country || "India",
         expiryMinutes: 5,
       });
     }
@@ -279,9 +268,6 @@ export const resendOTP = async (challengeId, user, options = {}) => {
       otp: rawOtp,
       userName: user.name || user.channelname || "Subscriber",
       deviceName: challenge.deviceMetadata?.deviceName || "New Device",
-      city: challenge.deviceMetadata?.city || "Unknown City",
-      state: challenge.deviceMetadata?.state || "Unknown State",
-      country: challenge.deviceMetadata?.country || "India",
       expiryMinutes: 5,
     });
   }

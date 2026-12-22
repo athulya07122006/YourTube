@@ -61,9 +61,6 @@ const otpChallengeSchema = new mongoose.Schema(
       browser: String,
       os: String,
       ip: String,
-      city: String,
-      state: String,
-      country: String,
     },
   },
   {

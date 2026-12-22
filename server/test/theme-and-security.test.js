@@ -106,15 +106,13 @@ async function runThemeAndSecurityTests() {
     // -------------------------------------------------------------
     console.log("👉 [3/6] Testing Theme API Endpoints (/user/theme)...");
     const themeDeviceId = "theme_preverified_device_001";
-    await trustDeviceForUser(testUser._id, themeDeviceId, { city: "Kochi", state: "Kerala" });
+    await trustDeviceForUser(testUser._id, themeDeviceId);
 
     // 1. GET /user/theme
     const getThemeRes = await request(app)
       .get("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
-      .set("x-device-id", themeDeviceId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala");
+      .set("x-device-id", themeDeviceId);
     assert.strictEqual(getThemeRes.status, 200);
     assert.strictEqual(getThemeRes.body.themePreference, "auto");
     assert(getThemeRes.body.serverTimeIST, "Must return serverTimeIST string");
@@ -124,8 +122,6 @@ async function runThemeAndSecurityTests() {
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", themeDeviceId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send({ themePreference: "dark" });
     assert.strictEqual(patchDarkRes.status, 200);
     assert.strictEqual(patchDarkRes.body.themePreference, "dark");
@@ -136,8 +132,6 @@ async function runThemeAndSecurityTests() {
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", themeDeviceId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send({ themePreference: "light" });
     assert.strictEqual(patchLightRes.status, 200);
     assert.strictEqual(patchLightRes.body.themePreference, "light");
@@ -152,8 +146,6 @@ async function runThemeAndSecurityTests() {
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", themeDeviceId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send({ themePreference: "invalid-blue-theme" });
     assert.strictEqual(invalidPrefRes.status, 400);
 
@@ -162,8 +154,6 @@ async function runThemeAndSecurityTests() {
       .patch("/user/theme")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", themeDeviceId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send({ themePreference: "auto" });
 
     // Clean up temporary Part B trusted device before testing cold Adaptive Login Security in Part C
@@ -174,18 +164,16 @@ async function runThemeAndSecurityTests() {
     // -------------------------------------------------------------
     // PART C: ADAPTIVE LOGIN SECURITY & DEVICE RECOGNITION
     // -------------------------------------------------------------
-    console.log("👉 [4/6] Testing Adaptive Login Security (New Device / New Location)...");
+    console.log("👉 [4/6] Testing Device-Based Login Security (Trusted vs. Unrecognized Device)...");
 
     const deviceAId = "device_test_secret_aaa_111";
     const deviceBId = "device_test_secret_bbb_222";
 
-    // 1. First login from Device A in Kochi, Kerala -> Untrusted device -> OTP required
+    // 1. First login from Device A -> Untrusted device -> OTP required
     const check1Res = await request(app)
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", deviceAId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send();
 
     assert.strictEqual(check1Res.status, 200);
@@ -222,50 +210,36 @@ async function runThemeAndSecurityTests() {
     assert(trustedA);
     assert.strictEqual(trustedA.isTrusted, true);
     assert.strictEqual(trustedA.isRevoked, false);
-    assert.strictEqual(trustedA.city, "Kochi");
-    assert.strictEqual(trustedA.state, "Kerala");
 
-    // 4. Repeated check from Device A in Kochi -> Recognized device & location -> ALLOWED without OTP!
+    // 4. Repeated check from Device A -> Recognized device -> ALLOWED without OTP!
     const check2Res = await request(app)
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", deviceAId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send();
     assert.strictEqual(check2Res.status, 200);
-    assert.strictEqual(check2Res.body.status, "allowed", "Recognized device & city must be allowed without OTP");
+    assert.strictEqual(check2Res.body.status, "allowed", "Recognized device must be allowed without OTP");
 
-    // 5. Login from Device A but NEW CITY (Mumbai, Maharashtra) -> OTP required
+    // 5. Login from trusted Device A with different IP/city headers -> Still ALLOWED (no location checks!)
     const check3Res = await request(app)
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", deviceAId)
-      .set("x-test-city", "Mumbai")
-      .set("x-test-state", "Maharashtra")
+      .set("x-forwarded-for", "198.51.100.20")
       .send();
     assert.strictEqual(check3Res.status, 200);
-    assert.strictEqual(check3Res.body.status, "otp_required", "New city must require OTP");
-    assert(check3Res.body.reason.includes("Mumbai"));
+    assert.strictEqual(check3Res.body.status, "allowed", "Trusted device must remain allowed across different IPs without city checks");
 
-    // Verify Mumbai OTP
-    await request(app)
-      .post("/auth/otp/verify")
-      .set("Authorization", `Bearer test-token-${testUser.email}`)
-      .send({ challengeId: check3Res.body.challengeId, otp: check3Res.body._testOtp });
-
-    // 6. Login from completely NEW DEVICE B in Kochi -> OTP required
+    // 6. Login from completely NEW DEVICE B -> OTP required
     const check4Res = await request(app)
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", deviceBId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send();
     assert.strictEqual(check4Res.status, 200);
     assert.strictEqual(check4Res.body.status, "otp_required", "Unrecognized device B must require OTP");
 
-    console.log("   ✅ Adaptive security verified: Recognized device allowed, new device/city/state require OTP.\n");
+    console.log("   ✅ Device security verified: Recognized device allowed from any IP, unrecognized device requires OTP.\n");
 
     // -------------------------------------------------------------
     // PART D: OTP HARDENING & SECURITY CONSTRAINTS
@@ -352,9 +326,7 @@ async function runThemeAndSecurityTests() {
     const listDevRes = await request(app)
       .get("/user/devices")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
-      .set("x-device-id", deviceAId)
-      .set("x-test-city", "Mumbai")
-      .set("x-test-state", "Maharashtra");
+      .set("x-device-id", deviceAId);
     assert.strictEqual(listDevRes.status, 200);
     assert(Array.isArray(listDevRes.body.devices));
     assert(listDevRes.body.devices.length >= 1);
@@ -363,22 +335,18 @@ async function runThemeAndSecurityTests() {
 
     // 2. Unauthorized user cannot revoke another user's device
     const otherUserDevId = "other_user_trusted_device_001";
-    await trustDeviceForUser(otherUser._id, otherUserDevId, { city: "Kochi", state: "Kerala" });
+    await trustDeviceForUser(otherUser._id, otherUserDevId);
     const unauthRevokeRes = await request(app)
       .delete(`/user/devices/${deviceToRevoke._id}`)
       .set("Authorization", `Bearer test-token-${otherUser.email}`)
-      .set("x-device-id", otherUserDevId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala");
+      .set("x-device-id", otherUserDevId);
     assert.strictEqual(unauthRevokeRes.status, 403, "Cannot revoke another user's device");
 
     // 3. Authorized owner revokes device
     const revokeRes = await request(app)
       .delete(`/user/devices/${deviceToRevoke._id}`)
       .set("Authorization", `Bearer test-token-${testUser.email}`)
-      .set("x-device-id", deviceAId)
-      .set("x-test-city", "Mumbai")
-      .set("x-test-state", "Maharashtra");
+      .set("x-device-id", deviceAId);
     assert.strictEqual(revokeRes.status, 200);
     assert.strictEqual(revokeRes.body.success, true);
 
@@ -387,8 +355,6 @@ async function runThemeAndSecurityTests() {
       .post("/auth/login-security/check")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
       .set("x-device-id", deviceAId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala")
       .send();
     assert.strictEqual(checkRevokedRes.status, 200);
     assert.strictEqual(checkRevokedRes.body.status, "otp_required", "Revoked device must require OTP again");
@@ -396,13 +362,11 @@ async function runThemeAndSecurityTests() {
 
     // 5. GET /user/login-history returns audit records (via another trusted device for testUser)
     const auditViewerDeviceId = "audit_viewer_trusted_device_001";
-    await trustDeviceForUser(testUser._id, auditViewerDeviceId, { city: "Kochi", state: "Kerala" });
+    await trustDeviceForUser(testUser._id, auditViewerDeviceId);
     const histRes = await request(app)
       .get("/user/login-history")
       .set("Authorization", `Bearer test-token-${testUser.email}`)
-      .set("x-device-id", auditViewerDeviceId)
-      .set("x-test-city", "Kochi")
-      .set("x-test-state", "Kerala");
+      .set("x-device-id", auditViewerDeviceId);
     assert.strictEqual(histRes.status, 200);
     assert(Array.isArray(histRes.body.history));
     assert(histRes.body.history.length >= 2);
